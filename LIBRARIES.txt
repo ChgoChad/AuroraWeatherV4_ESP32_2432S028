@@ -1,0 +1,17 @@
+Aurora Weather V4 required libraries
+
+Arduino core:
+- esp32 by Espressif Systems, 3.x
+
+Arduino Library Manager:
+- GFX Library for Arduino (moononournation)
+- ArduinoJson (Benoit Blanchon), 7.x
+- JPEGDEC (Larry Bank / bitbank2)
+- NimBLE-Arduino (h2zero), version 2.x  <-- NEW in V4.2 (Bluetooth mouse)
+
+Built into the ESP32 Arduino core:
+- WiFi, HTTPClient, WiFiClientSecure, Preferences, SPI, SD
+
+V4.2 adds ONE library (NimBLE-Arduino 2.x) to replace the ESP32 core's built-in BLE stack. The new renderer (AuroraGfx.h), fonts (AuroraFonts.h) and icons
+(AuroraIcons.h) are plain headers inside the sketch folder.
+Fonts: Inter, SIL Open Font License 1.1 (tools/Inter-OFL.txt).
