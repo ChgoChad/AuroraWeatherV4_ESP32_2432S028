@@ -1,5 +1,8 @@
 # Aurora Weather V4.3.0 - ESP32-2432S028 / "CYD" 2.8" 320x240
 
+> [!NOTE]
+> I need to give a shout out to the original creator of this code and project [**mlw595**](https://github.com/miw595). You can find his repo of the project [here](https://github.com/miw595/ESP32_WeatherApp). Most of the code in the repo is his, I have only made a few modifications and added features after the **v4.2.0** release.
+
 V4 is a **graphics and UX release** of V3.18.x. Everything hardware-critical from V3 is carried over
 untouched (software-SPI TFT and touch, clean-boot Wi-Fi flow, BLE coexistence, the low-memory
 streaming weather parser, I/O recovery, per-rotation touch calibration). What changed is how the
