@@ -1,0 +1,53 @@
+# ---- Arduino / ESP32 build output ----
+# Arduino IDE/CLI sketch build directory (e.g. build/esp32.esp32.esp32da)
+/build/
+# Stray artifacts if built elsewhere
+*.elf
+*.map
+*.hex
+*.d
+compile_commands.json
+includes.cache
+
+# ---- Host preview tool (native macOS build) ----
+tools/host_preview/sim
+tools/host_preview/out/
+
+# ---- Python tooling (tools/gen_fonts.py) ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ---- Editor / IDE (machine-specific paths) ----
+.vscode/
+.theia/
+*.code-workspace
+
+# ---- macOS ----
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+.Spotlight-V100
+.Trashes
+
+# ---- Windows / Linux ----
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+*~
+.directory
+
+# ---- Logs & temp ----
+*.log
+*.tmp
+*.swp
+*.bak
+
+# ---- Local secrets (keep credentials out of git) ----
+secrets.h
+Secrets.h
+arduino_secrets.h
+credentials.h
+.env
