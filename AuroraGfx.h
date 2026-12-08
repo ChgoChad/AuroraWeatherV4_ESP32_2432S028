@@ -360,15 +360,35 @@ static void curveFill(Canvas &c, const float *ycurve, int xstart, int n, float y
 // -----------------------------------------------------------------------------
 enum { AL_LEFT = 0, AL_CENTER = 1, AL_RIGHT = 2 };
 
-static inline const AGlyph *glyphFor(const AFont &f, unsigned char ch) {
+static inline int glyphIndex(const AFont &f, unsigned char ch) {
   if (ch < f.first || ch > f.last) ch = '?';
   int i = f.map[ch - f.first];
-  if (i < 0) { i = f.map[' ' - f.first]; if (i < 0) return nullptr; }
-  return &f.glyphs[i];
+  if (i < 0) i = f.map[' ' - f.first];
+  return i;
+}
+static inline const AGlyph *glyphFor(const AFont &f, unsigned char ch) {
+  int i = glyphIndex(f, ch);
+  return i < 0 ? nullptr : &f.glyphs[i * f.phases];
+}
+// Kerning between two characters in 1/16 px (binary search of the sorted pair table).
+static inline int kern16(const AFont &f, unsigned char a, unsigned char b) {
+  if (!f.numKern || !b) return 0;
+  uint16_t key = (uint16_t)((a << 8) | b);
+  int lo = 0, hi = f.numKern - 1;
+  while (lo <= hi) {
+    int mid = (lo + hi) >> 1;
+    uint16_t k = f.kern[mid].pair;
+    if (k == key) return f.kern[mid].k16;
+    if (k < key) lo = mid + 1; else hi = mid - 1;
+  }
+  return 0;
 }
 static int textWidth(const AFont &f, const char *s) {
   int a16 = 0;
-  for (; *s; ++s) { const AGlyph *g = glyphFor(f, (unsigned char)*s); if (g) a16 += g->adv16; }
+  for (; *s; ++s) {
+    const AGlyph *g = glyphFor(f, (unsigned char)*s);
+    if (g) a16 += g->adv16 + kern16(f, (unsigned char)s[0], (unsigned char)s[1]);
+  }
   return (a16 + 8) >> 4;
 }
 // Letter-spaced width (extra px between glyphs) for small caps headings.
@@ -377,10 +397,22 @@ static int textWidthSp(const AFont &f, const char *s, int extra) {
   return textWidth(f, s) + (n > 0 ? (n - 1) * extra : 0);
 }
 
-static const uint8_t AG_A4TO5[16] = {0, 2, 4, 6, 9, 11, 13, 15, 17, 19, 21, 24, 26, 28, 30, 32};
+// Text edges are blended in linear light (sRGB curve, tables in AuroraFonts.h).
+// Blending in the panel's gamma-encoded space makes light-on-dark text look thin
+// and dark-on-light text look heavy; this keeps stem weight even everywhere.
+// a8: 0..255 coverage.
+static inline uint16_t blendLin565(uint16_t bg, uint16_t fg, uint32_t a8) {
+  const uint32_t ia = 255 - a8;
+  uint32_t r = (AG_LIN5[fg >> 11] * a8 + AG_LIN5[bg >> 11] * ia + 127) / 255;
+  uint32_t g = (AG_LIN6[(fg >> 5) & 63] * a8 + AG_LIN6[(bg >> 5) & 63] * ia + 127) / 255;
+  uint32_t b = (AG_LIN5[fg & 31] * a8 + AG_LIN5[bg & 31] * ia + 127) / 255;
+  return (uint16_t)((AG_ENC5[r >> 2] << 11) | (AG_ENC6[g >> 2] << 5) | AG_ENC5[b >> 2]);
+}
 
 // Draw text with baseline at ybase. colTop/colBot give an optional vertical
-// gradient across the font's ascent; alpha scales the whole run.
+// gradient across the font's ascent; alpha scales the whole run. Glyphs are
+// positioned with 1/16 px precision: the pen's fraction selects one of the
+// font's pre-shifted sub-pixel variants, and kerning pairs are applied.
 static void textGrad(Canvas &c, const AFont &f, int x, int ybase, const char *s,
                      Col colTop, Col colBot, int align = AL_LEFT, uint8_t alpha = 255, int spacing = 0) {
   if (!s || !*s) return;
@@ -390,12 +422,16 @@ static void textGrad(Canvas &c, const AFont &f, int x, int ybase, const char *s,
   if (x >= c.kx1 || x + tw < c.kx0) return;
   bool flat = (colTop.r == colBot.r && colTop.g == colBot.g && colTop.b == colBot.b);
   uint16_t p565 = to565(colTop);
+  const int P = f.phases ? f.phases : 1;
   int pen16 = x * 16;
   for (const char *q = s; *q; ++q) {
-    const AGlyph *g = glyphFor(f, (unsigned char)*q);
-    if (!g) continue;
+    int gi = glyphIndex(f, (unsigned char)*q);
+    if (gi < 0) continue;
+    int ipx = pen16 >> 4, ph = ((pen16 & 15) * P + 8) >> 4;
+    if (ph >= P) { ph = 0; ++ipx; }
+    const AGlyph *g = &f.glyphs[gi * P + ph];
     if (g->w) {
-      int gx = ((pen16 + 8) >> 4) + g->xo, gy = ybase + g->yo;
+      int gx = ipx + g->xo, gy = ybase + g->yo;
       if (gx < c.kx1 && gx + g->w > c.kx0 && gy < c.ky1 && gy + g->h > c.ky0) {
         const uint8_t *bits = f.bits + g->off;
         for (int row = 0; row < g->h; ++row) {
@@ -411,15 +447,15 @@ static void textGrad(Canvas &c, const AFont &f, int x, int ybase, const char *s,
             uint8_t b = bits[idx >> 1];
             uint8_t a4 = (idx & 1) ? (b & 15) : (b >> 4);
             if (!a4) continue;
-            uint32_t a5 = AG_A4TO5[a4];
-            if (alpha != 255) a5 = (a5 * alpha + 127) / 255;
+            uint32_t a8 = a4 * 17u;
+            if (alpha != 255) a8 = (a8 * alpha + 127) / 255;
             uint16_t *dp = d + (px - c.ox);
-            *dp = (a5 >= 32) ? rowCol : mix565(*dp, rowCol, a5);
+            *dp = (a8 >= 255) ? rowCol : blendLin565(*dp, rowCol, a8);
           }
         }
       }
     }
-    pen16 += g->adv16 + spacing * 16;
+    pen16 += g->adv16 + kern16(f, (unsigned char)q[0], (unsigned char)q[1]) + spacing * 16;
   }
 }
 static inline void text(Canvas &c, const AFont &f, int x, int ybase, const char *s, Col col,

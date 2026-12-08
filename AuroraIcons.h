@@ -271,13 +271,12 @@ static void navIcon(Canvas &c, int idx, float cx, float cy, Col col) {
       capsule(c, cx + 5.7f, cy - 2.2f, cx + 7.2f, cy - 3.7f, 1.4f, col);
     } break;
     case 4: iconClock(c, cx, cy, col, 6.6f); break;
-    case 5: {
-      strokeRRect(c, cx - 7.5f, cy - 5.5f, 15, 11, 2.2f, col, 255, 1.5f);
-      float m[6] = {cx - 5, cy + 3.2f, cx - 1.4f, cy - 1.6f, cx + 1.8f, cy + 3.2f};
-      fillPoly(c, m, 3, col);
-      float m2[6] = {cx, cy + 3.2f, cx + 3.0f, cy - 0.6f, cx + 6, cy + 3.2f};
-      fillPoly(c, m2, 3, col);
-      disc(c, cx + 3.6f, cy - 2.6f, 1.3f, col);
+    case 5: {   // radar: range rings, sweep line, one echo
+      ring(c, cx, cy, 7.0f, col, 255, 1.3f);
+      ring(c, cx, cy, 3.8f, col, 170, 1.1f);
+      capsule(c, cx, cy, cx + 5.0f, cy - 5.0f, 1.4f, col);
+      disc(c, cx, cy, 1.4f, col);
+      disc(c, cx - 3.4f, cy + 2.6f, 1.3f, col);
     } break;
     case 6: {
       for (int i = 0; i < 3; ++i) {

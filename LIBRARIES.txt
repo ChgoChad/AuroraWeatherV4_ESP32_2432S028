@@ -6,7 +6,8 @@ Arduino core:
 Arduino Library Manager:
 - GFX Library for Arduino (moononournation)
 - ArduinoJson (Benoit Blanchon), 7.x
-- JPEGDEC (Larry Bank / bitbank2)
+- JPEGDEC (Larry Bank / bitbank2)  (startup splash)
+- PNGdec (Larry Bank / bitbank2)   (RADAR tab frames)
 - NimBLE-Arduino (h2zero), version 2.x  <-- NEW in V4.2 (Bluetooth mouse)
 
 Built into the ESP32 Arduino core:

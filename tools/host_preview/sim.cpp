@@ -38,13 +38,25 @@ static Weather makeWeather(int code, bool day) {
   return w;
 }
 
+
+static Climate makeClimate(const char *mode, const char *action, const char *fan) {
+  Climate a; a.configured = true; a.valid = true; a.online = true; a.unitF = true;
+  strcpy(a.name, "Living Room AC"); strcpy(a.hvacMode, mode); strcpy(a.hvacAction, action); strcpy(a.fanMode, fan);
+  a.current = 76; a.target = strcmp(mode, "off") && strcmp(mode, "fan_only") ? 72 : NAN; a.minT = 60; a.maxT = 86; a.step = 1;
+  const char *md[5] = {"off", "cool", "dry", "fan_only", "auto"}; a.modeCount = 5;
+  for (int i = 0; i < 5; ++i) strcpy(a.modes[i], md[i]);
+  const char *fn[6] = {"auto", "silent", "low", "medium", "high", "full"}; a.fanCount = 6;
+  for (int i = 0; i < 6; ++i) strcpy(a.fans[i], fn[i]);
+  return a;
+}
+
 static const char SS[10][33] = {"Home_n300", "ORBI07", "ATTt2nM2VS", "xfinitywifi", "NETGEAR-5G-Guest", "Linksys_2.4G", "", "", "", ""};
 static const int RS[10] = {-52, -66, -78, -88, -91, -84, 0, 0, 0, 0};
 
 static UiModel baseModel(const Weather *w) {
   UiModel m; m.wx = w; m.wifiOn = true; m.location = "Midlothian, TX"; m.timeValid = true;
   m.tm.tm_hour = 14; m.tm.tm_min = 24; m.tm.tm_mday = 2; m.tm.tm_mon = 10; m.tm.tm_year = 126; m.tm.tm_wday = 1;
-  m.tzAbbr = "CST"; m.tzName = "America/Chicago"; m.nowMinute = 14 * 60 + 24; m.sdReady = true; m.photoCount = 12;
+  m.tzAbbr = "CST"; m.tzName = "America/Chicago"; m.nowMinute = 14 * 60 + 24; m.sdReady = true; m.radarFrames = RADAR_FRAMES;
   m.scanCount = 6; m.ssids = SS; m.rssi = RS; m.fw = "4.1.0"; m.phase = 0; return m;
 }
 
@@ -69,15 +81,25 @@ int main(int argc, char **argv) {
   m.nowMinute = 21 * 60; page("04b_sun_night", m); m.nowMinute = 14 * 60 + 24;
   m.page = PAGE_TIME; page("05_time", m);
   m.timeValid = false; page("05b_time_sync", m); m.timeValid = true;
-  m.page = PAGE_PHOTO; page("06_photos_info_nocard", [&]{ UiModel q = m; q.sdReady = false; q.photoCount = 0; return q; }());
-  page("06b_photos_info_failed", [&]{ UiModel q = m; q.photoFailed = true; return q; }());
-  m.page = PAGE_PHOTO; page("06_photos", m);
+  m.page = PAGE_RADAR; page("06_radar_info_nocard", [&]{ UiModel q = m; q.sdReady = false; q.radarFrames = 0; return q; }());
+  page("06b_radar_info_downloading", [&]{ UiModel q = m; q.radarFrames = 3; return q; }());
+  page("06d_radar_info_ble", [&]{ UiModel q = m; q.radarFrames = 0; q.radarStatus = "!Paused while the Bluetooth mouse is on"; return q; }());
   m.page = PAGE_SETTINGS; m.sview = SETTINGS_MAIN; page("07_settings", m);
   m.sview = SETTINGS_WIFI_SCANNING; page("08_wifi_scan", m);
   m.sview = SETTINGS_WIFI_LIST; page("09_wifi_list", m);
   m.sview = SETTINGS_LOCATION; m.locName = "Midlothian, TX"; m.locLat = "32.48290"; m.locLon = "-96.99440"; page("10_location", m);
   m.sview = SETTINGS_KEYBOARD; m.kbTitle = "WI-FI PASSWORD"; m.kbSub = "Network: Home_n300"; m.kbText = "example-password"; page("11_keyboard", m);
   m.sview = SETTINGS_MOUSE; page("12_mouse", m);
+
+  // AC page (Home Assistant climate)
+  Climate acCool = makeClimate("cool", "cooling", "auto"), acOff = makeClimate("off", "off", "low"), acNone;
+  Climate acHeat = makeClimate("heat", "heating", "high"); acHeat.target = 68; acHeat.current = 64;
+  Climate acErr = makeClimate("cool", "idle", "medium"); strcpy(acErr.err, "HA offline");
+  { UiModel q = baseModel(&wDay); q.page = PAGE_AC; q.ac = &acCool; page("13_ac_cool", q);
+    q.ac = &acOff; page("13b_ac_off", q);
+    q.ac = &acNone; page("13c_ac_unconfigured", q);
+    q.ac = &acHeat; page("13d_ac_heat", q);
+    q.ac = &acErr; page("13e_ac_error", q); }
 
   // portrait variants
   UiModel p = baseModel(&wDay);
@@ -87,6 +109,7 @@ int main(int argc, char **argv) {
   p.page = PAGE_SUN; page("23_p_sun", p, 240, 320);
   p.page = PAGE_TIME; page("24_p_time", p, 240, 320);
   p.page = PAGE_SETTINGS; p.sview = SETTINGS_MAIN; page("25_p_settings", p, 240, 320);
+  { UiModel q = p; q.page = PAGE_AC; q.sview = SETTINGS_MAIN; q.ac = &acCool; page("27_p_ac", q, 240, 320); }
   p.sview = SETTINGS_KEYBOARD; p.kbTitle = "WI-FI PASSWORD"; p.kbSub = "Network: Home_n300"; p.kbText = "example-password"; page("26_p_keyboard", p, 240, 320);
 
   // stand-alone screens
@@ -94,10 +117,19 @@ int main(int argc, char **argv) {
   setSize(320, 240); uiStatusScreen(320, 240, "CONNECTING WI-FI", "Home_n300", "", T_CYAN, 1); savePPM(out + "/31_status_connecting.ppm");
   setSize(320, 240); uiCalibrationScreen(320, 240, 28, 28, 0, "Touch TOP LEFT"); savePPM(out + "/32_calibration.ppm");
 
-  // photo tab: JPEG region comes from python (argv[3]); only the nav bar is composed by the UI
+  // radar tab: the map frame comes from python (argv[3]); the UI composes only the
+  // time chip, intensity key and nav bar on top, exactly like the firmware does.
   if (argc > 3) { FILE *f = fopen(argv[3], "rb"); if (f) { int w, h, mx; if (fscanf(f, "P6 %d %d %d", &w, &h, &mx) == 3) { fgetc(f); setSize(w, h);
       for (int i = 0; i < w * h; ++i) { int r = fgetc(f), g = fgetc(f), b = fgetc(f); fb[i] = to565(mk(r, g, b)); }
-      UiModel q = baseModel(&wDay); q.page = PAGE_PHOTO; uiRenderRegion(w, h, q, Rect{0, uiNavTop(h), w, UI_NAV_H}); savePPM(out + "/06c_photo_tab.ppm"); } fclose(f); } }
+      UiModel q = baseModel(&wDay); q.page = PAGE_RADAR; q.radarPlaying = true; q.radarFrameIdx = 3; q.radarTimeValid = true;
+      q.radarFrameTm.tm_hour = 20; q.radarFrameTm.tm_min = 0;
+      RadarLayout L = radarLayout(w, h);
+      uiRenderRegion(w, h, q, L.chip); uiRenderRegion(w, h, q, L.key); uiRenderRegion(w, h, q, L.anim); uiRenderRegion(w, h, q, Rect{0, uiNavTop(h), w, UI_NAV_H});
+      savePPM(out + "/06c_radar_tab.ppm");
+      // still mode: newest frame, play button
+      q.radarAnimate = false; q.radarFrameIdx = q.radarFrames - 1; q.radarFrameTm.tm_min = 30;
+      uiRenderRegion(w, h, q, L.chip); uiRenderRegion(w, h, q, L.anim);
+      savePPM(out + "/06e_radar_still.ppm"); } fclose(f); } }
   // animation frames (NOW page at different clock values)
   { UiModel a = baseModel(&wDay); a.page = PAGE_NOW; float ts[3] = {0.0f, 1.3f, 2.9f};
     const Weather *ws[4] = {&wDay, &wRain, &wSnow, &wStorm};

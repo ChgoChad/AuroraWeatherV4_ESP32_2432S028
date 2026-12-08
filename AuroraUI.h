@@ -8,6 +8,7 @@
  * exactly what you can tap.
  */
 #include <stdio.h>
+#include <strings.h>
 #include "AuroraTypes.h"
 #include "AuroraIcons.h"
 
@@ -141,7 +142,7 @@ static void uiNav(Canvas &c, const UiModel &m) {
   if (!c.hitsY(y, c.H)) return;
   gradV(c, 0, y, W, UI_NAV_H, mk(9, 20, 38), mk(6, 13, 27));
   fillRect(c, 0, y, W, 1, mk(34, 62, 92));
-  static const char *labels[7] = {"NOW", "24H", "7D", "SUN", "TIME", "PIC", "SET"};
+  static const char *labels[7] = {"NOW", "24H", "7D", "SUN", "TIME", "RADAR", "SET"};
   int bw = W / 7;
   int extra = W - bw * 7;
   for (int i = 0; i < 7; ++i) {
@@ -197,6 +198,15 @@ static void uiToggle(Canvas &c, const Rect &r, const char *label, bool on) {
   textMid(c, narrow ? FONT_SM : FONT_SMB, lx0 + (r.x + r.w - lx0) / 2, r.y + r.h / 2, label, on ? T_TEXT : T_MUTED);
 }
 
+// Toggle whose label is the longest of `labels` (best first, nullptr-terminated) that fits.
+static void uiToggleFit(Canvas &c, const Rect &r, const char *const *labels, bool on) {
+  bool narrow = r.w < 90;
+  int avail = r.w - (narrow ? 28 : 36) - 4;
+  const char *pick = labels[0];
+  for (int i = 0; labels[i]; ++i) { pick = labels[i]; if (textWidth(narrow ? FONT_SM : FONT_SMB, pick) <= avail) break; }
+  uiToggle(c, r, pick, on);
+}
+
 static void uiStepper(Canvas &c, const Rect &minus, const Rect &plus, const Rect &val, const char *valueText) {
   uiButton(c, minus, "-", BTN_NORMAL, FONT_MD);
   uiButton(c, plus, "+", BTN_NORMAL, FONT_MD);
@@ -223,18 +233,24 @@ struct SettingsLayout {
   Rect wifi, loc;
   Rect rotLabel, rot[4];
   Rect brTrack, brValue;
-  Rect photos, rescan;
+  Rect radar, radarRefresh, ha;
   Rect mouse, cal;
+  Rect cycMinus, cycValue, cycPlus;   // page auto-cycle interval stepper
+  bool cycLabel;                      // portrait: separate "Page time" label left of the stepper
 };
 static SettingsLayout settingsLayout(int W, int H) {
   SettingsLayout L; (void)H;
   if (uiLandscape(W)) {
+    // No spare row above the nav bar, so the interval stepper shares the radar row
+    // and MOUSE / REFRESH RADAR / CALIBRATE share the last row.
     L.wifi = {8, 31, 148, 26};  L.loc = {164, 31, 148, 26};
     L.rotLabel = {8, 67, 70, 24};
     for (int i = 0; i < 4; ++i) L.rot[i] = {84 + i * 57, 67, 57, 24};
     L.brTrack = {84, 102, 186, 26}; L.brValue = {276, 102, 36, 26};
-    L.photos = {8, 138, 148, 26}; L.rescan = {164, 138, 148, 26};
-    L.mouse = {8, 174, 148, 26}; L.cal = {164, 174, 148, 26};
+    L.radar = {8, 138, 72, 26}; L.ha = {84, 138, 72, 26};   // two narrow switches share the row
+    L.cycMinus = {164, 138, 36, 26}; L.cycValue = {200, 138, 76, 26}; L.cycPlus = {276, 138, 36, 26};
+    L.cycLabel = false;
+    L.mouse = {8, 174, 98, 26}; L.radarRefresh = {111, 174, 98, 26}; L.cal = {214, 174, 98, 26};
   } else {
     int pw = (W - 24) / 2;
     L.wifi = {8, 32, pw, 28};  L.loc = {16 + pw, 32, pw, 28};
@@ -242,10 +258,20 @@ static SettingsLayout settingsLayout(int W, int H) {
     int sw = (W - 8 - 76) / 4;
     for (int i = 0; i < 4; ++i) L.rot[i] = {76 + i * sw, 70, sw, 26};
     L.brTrack = {76, 108, W - 76 - 44, 26}; L.brValue = {W - 40, 108, 32, 26};
-    L.photos = {8, 148, pw, 28}; L.rescan = {16 + pw, 148, pw, 28};
-    L.mouse = {8, 188, pw, 28}; L.cal = {16 + pw, 188, pw, 28};
+    L.radar = {8, 146, pw, 28}; L.radarRefresh = {16 + pw, 146, pw, 28};
+    L.mouse = {8, 182, pw, 28}; L.cal = {16 + pw, 182, pw, 28};
+    L.ha = {8, 218, W - 16, 28};
+    L.cycPlus = {W - 52, 254, 44, 28}; L.cycValue = {W - 122, 254, 70, 28}; L.cycMinus = {W - 166, 254, 44, 28};
+    L.cycLabel = true;
   }
   return L;
+}
+
+// 15 -> "15s", 60 -> "1m", 90 -> "1m30"
+static void uiFmtDuration(char *b, size_t n, int sec) {
+  if (sec < 60) snprintf(b, n, "%ds", sec);
+  else if (sec % 60 == 0) snprintf(b, n, "%dm", sec / 60);
+  else snprintf(b, n, "%dm%02d", sec / 60, sec % 60);
 }
 
 struct KbLayout {
@@ -270,8 +296,8 @@ static KbLayout kbLayout(int W, int H) {
   return K;
 }
 static const char *kbRows(int row, bool upper, bool sym) {
-  static const char *lo[] = {"qwertyui", "opasdfgh", "jklzxcvb", "nm.-_@!?"};
-  static const char *up[] = {"QWERTYUI", "OPASDFGH", "JKLZXCVB", "NM.-_@!?"};
+  static const char *lo[] = {"abcdefgh", "ijklmnop", "qrstuvwx", "yz.-_@!?"};
+  static const char *up[] = {"ABCDEFGH", "IJKLMNOP", "QRSTUVWX", "YZ.-_@!?"};
   static const char *sy[] = {"12345678", "90.-+*$#", "=/:;(),?", "[]{}<>\\|"};
   return sym ? sy[row] : (upper ? up[row] : lo[row]);
 }
@@ -716,7 +742,7 @@ static void pageTime(Canvas &c, const UiModel &m) {
     int bx = 28, bw = W - 56, by = bot - 13;
     fillRRect(c, bx, by, bw, 5, 2.5f, mk(126, 144, 172));
     float x0f = bx + bw * (m.wx->sunriseMinute / 1440.0f), x1f = bx + bw * (m.wx->sunsetMinute / 1440.0f);
-    rrect(c, x0f, (float)by, x1f - x0f, 5, 2.5f, RStyle{mk(255, 170, 70), mk(255, 170, 70), 255, mk(255, 170, 70), mk(255, 170, 70), 0, 0});
+    rrect(c, x0f, (float)by, x1f - x0f, 5, 2.5f, RStyle{mk(255, 170, 70), mk(150, 170, 70), 255, mk(150, 170, 70), mk(150, 170, 70), 0, 0});
     for (int px = (int)x0f; px < (int)x1f; ++px) fillRect(c, px, by + 1, 1, 3, lerpCol(T_ORANGE, T_YELLOW, 1.0f - fabsf((px - x0f) / (x1f - x0f) - 0.5f) * 2.0f));
     float nx = bx + bw * ((t.tm_hour * 60 + t.tm_min) / 1440.0f);
     glow(c, nx, by + 2.5f, 2, 9, T_TEXT, 0.4f);
@@ -726,32 +752,100 @@ static void pageTime(Canvas &c, const UiModel &m) {
 }
 
 // ----------------------------------------------------------------------------
-// PHOTOS
+// RADAR
 // ----------------------------------------------------------------------------
-// Shown when the PIC tab has no photo to display (no SD card, empty folder, or
-// nothing decodable). When photos exist the sketch decodes the JPEG itself and
-// overlays only the navigation bar.
-static void pagePhoto(Canvas &c, const UiModel &m) {
-  uiBackground(c); uiHeader(c, m, "PHOTOS");
+// While the loop plays, the sketch streams each cached map frame straight to the
+// panel and then re-composes only these small opaque rectangles (plus the nav bar)
+// on top. They must paint every pixel: the band buffer holds no map pixels.
+struct RadarLayout { Rect chip, key, anim; };
+static RadarLayout radarLayout(int W, int H) {
+  RadarLayout L;
+  int mapH = H - UI_NAV_H;
+  L.chip = {4, 4, 124, 20};
+  L.key  = {W - 90, mapH - 16, 86, 12};
+  L.anim = {W - 40, 4, 36, 24};      // play / pause the loop
+  return L;
+}
+
+static void radarOverlay(Canvas &c, const UiModel &m) {
+  int W = c.W, H = c.H; RadarLayout L = radarLayout(W, H);
+  const Col bg = mk(8, 18, 34), edge = mk(52, 86, 120);
+  { // time chip: "8:30 PM" + one dot per frame
+    const Rect &r = L.chip;
+    if (c.hitsY(r.y, r.y + r.h)) {
+      fillRect(c, r.x, r.y, r.w, r.h, bg);
+      fillRect(c, r.x, r.y, r.w, 1, edge); fillRect(c, r.x, r.y + r.h - 1, r.w, 1, edge);
+      fillRect(c, r.x, r.y, 1, r.h, edge); fillRect(c, r.x + r.w - 1, r.y, 1, r.h, edge);
+      char b[16];
+      if (m.radarTimeValid) {
+        int h12 = m.radarFrameTm.tm_hour % 12; if (h12 == 0) h12 = 12;
+        snprintf(b, sizeof(b), "%d:%02d %s", h12, m.radarFrameTm.tm_min, m.radarFrameTm.tm_hour >= 12 ? "PM" : "AM");
+      } else snprintf(b, sizeof(b), "--:--");
+      bool newest = m.radarFrameIdx >= m.radarFrames - 1;
+      text(c, FONT_SMB, r.x + 7, r.y + 15, b, newest ? T_TEAL : T_TEXT);
+      int n = m.radarFrames > 0 ? m.radarFrames : 1;
+      float dx = 7.0f, x0 = r.x + r.w - 8 - (n - 1) * dx;
+      for (int i = 0; i < n; ++i)
+        disc(c, x0 + i * dx, r.y + r.h * 0.5f, i == m.radarFrameIdx ? 2.6f : 1.8f,
+             i == m.radarFrameIdx ? (newest ? T_TEAL : T_TEXT) : mk(70, 98, 128));
+    }
+  }
+  { // animation toggle: shows what a tap will do (pause while looping, play while still)
+    const Rect &r = L.anim;
+    if (c.hitsY(r.y, r.y + r.h)) {
+      fillRect(c, r.x, r.y, r.w, r.h, bg);
+      Col fc = m.radarAnimate ? edge : mk(40, 130, 160);
+      fillRect(c, r.x, r.y, r.w, 1, fc); fillRect(c, r.x, r.y + r.h - 1, r.w, 1, fc);
+      fillRect(c, r.x, r.y, 1, r.h, fc); fillRect(c, r.x + r.w - 1, r.y, 1, r.h, fc);
+      float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f;
+      if (m.radarAnimate) {
+        fillRRect(c, cx - 5.5f, cy - 6, 4, 12, 1.2f, T_TEXT);
+        fillRRect(c, cx + 1.5f, cy - 6, 4, 12, 1.2f, T_TEXT);
+      } else {
+        float tri[6] = {cx - 4.5f, cy - 6.5f, cx - 4.5f, cy + 6.5f, cx + 6.5f, cy};
+        fillPoly(c, tri, 3, T_TEAL);
+      }
+    }
+  }
+  { // intensity key: light -> heavy (approximate NWS reflectivity colours)
+    const Rect &r = L.key;
+    if (c.hitsY(r.y, r.y + r.h)) {
+      fillRect(c, r.x, r.y, r.w, r.h, bg);
+      static const uint8_t cols[7][3] = {{4, 233, 231}, {1, 159, 244}, {2, 253, 2}, {1, 197, 1},
+                                         {253, 248, 2}, {253, 149, 0}, {212, 0, 0}};
+      int sw = 6, x = r.x + 4;
+      for (int i = 0; i < 7; ++i) fillRect(c, x + i * sw, r.y + 3, sw, r.h - 6, mk(cols[i][0], cols[i][1], cols[i][2]));
+      text(c, FONT_XXS, x + 7 * sw + 4, r.y + r.h - 3, "HEAVY", T_MUTED, AL_LEFT, 255, 0);
+    }
+  }
+}
+
+// Info screen, shown whenever there is no cached loop to play (no SD card,
+// still downloading, no Wi-Fi/clock yet, or paused by the Bluetooth mouse).
+static void pageRadar(Canvas &c, const UiModel &m) {
+  if (m.radarPlaying) { radarOverlay(c, m); uiNav(c, m); return; }
+  uiBackground(c); uiHeader(c, m, "RADAR");
   int W = c.W, H = c.H, top = uiBodyTop(), bot = uiBodyBottom(H);
   panel(c, 8, top, W - 16, bot - top, true, 12);
-  Col st = (m.sdReady && !m.photoFailed) ? T_TEAL : T_ORANGE;
+  bool ok = m.sdReady && !(m.radarStatus && m.radarStatus[0] == '!');
+  Col st = ok ? T_TEAL : T_ORANGE;
   disc(c, 30, top + 22, 12, st, 36);
-  iconSD(c, 30, top + 22, st, mk(16, 36, 58));
-  const char *head = !m.sdReady ? "SD card not found" : (m.photoFailed ? "Photos can't be displayed" : "SD card ready");
+  if (m.sdReady) navIcon(c, PAGE_RADAR, 30, top + 22, st);
+  else iconSD(c, 30, top + 22, st, mk(16, 36, 58));
+  const char *head = !m.sdReady ? "SD card not found" : (!ok ? "Radar unavailable" : (m.radarFrames >= RADAR_FRAMES ? "Radar ready" : "Downloading radar"));
   text(c, FONT_SMB, 50, top + 20, head, st);
-  char b[56];
-  if (!m.sdReady) snprintf(b, sizeof(b), "Insert a FAT32 card, then Rescan SD");
-  else if (m.photoCount == 0) snprintf(b, sizeof(b), "No JPEG files found in /photos");
-  else snprintf(b, sizeof(b), "%d JPEG photo%s in /photos", m.photoCount, m.photoCount == 1 ? "" : "s");
+  char b[64];
+  if (!m.sdReady) snprintf(b, sizeof(b), "Radar frames are cached on a FAT32 SD card");
+  else if (m.radarStatus && m.radarStatus[0]) snprintf(b, sizeof(b), "%s", m.radarStatus[0] == '!' ? m.radarStatus + 1 : m.radarStatus);
+  else snprintf(b, sizeof(b), "%d of %d frames downloaded", m.radarFrames, RADAR_FRAMES);
   textFit(c, FONT_SM, 50, top + 36, b, T_MUTED, W - 70);
   gradH(c, 20, top + 50, W - 40, 1, mk(50, 80, 112), mk(50, 80, 112));
   int gx = 20, gw = (W - 40 - 8) / 2, gy = top + 58, gh = 30;
   struct Cell { const char *l; char v[20]; Col col; } cells[4];
-  cells[0] = {"PHOTO TAB", "", m.photoEnabled ? T_TEAL : T_MUTED}; snprintf(cells[0].v, 20, "%s", m.photoEnabled ? "In cycle" : "Hidden");
-  cells[1] = {"SHOWN FOR", "", T_TEXT}; snprintf(cells[1].v, 20, "%d sec", m.cycleSec);
-  cells[2] = {"ORDER", "", T_TEXT}; snprintf(cells[2].v, 20, "A to Z");
-  cells[3] = {"NEXT PHOTO", "", T_TEXT}; snprintf(cells[3].v, 20, "Each visit");
+  cells[0].l = "RADAR TAB"; cells[0].col = m.radarEnabled ? T_TEAL : T_MUTED; snprintf(cells[0].v, 20, "%s", m.radarEnabled ? "In cycle" : "Hidden");
+  cells[1].l = "SHOWN FOR"; cells[1].col = T_TEXT; snprintf(cells[1].v, 20, "%d sec", m.cycleSec);
+  cells[2].l = "AREA";      cells[2].col = T_TEXT; snprintf(cells[2].v, 20, "%d mi wide", RADAR_SPAN_MI * W / 320);
+  cells[3].l = "LOOP";      cells[3].col = T_TEXT; snprintf(cells[3].v, 20, "%d min", (RADAR_FRAMES - 1) * RADAR_STEP_MIN);
   for (int i = 0; i < 4; ++i) {
     int x = gx + (i % 2) * (gw + 8), y = gy + (i / 2) * (gh + 6);
     fillRRect(c, x, y, gw, gh, 7, mk(12, 26, 46), 200);
@@ -759,9 +853,325 @@ static void pagePhoto(Canvas &c, const UiModel &m) {
     text(c, FONT_XXS, x + 10, y + 12, cells[i].l, T_DIM, AL_LEFT, 255, 1);
     text(c, FONT_SMB, x + 10, y + 25, cells[i].v, cells[i].col);
   }
-  const char *hint = m.photoFailed ? "Use baseline JPEGs up to about 2500 px wide"
-                   : (!m.sdReady ? "Card needs a /photos folder with .jpg files" : (m.photoCount == 0 ? "Copy .jpg files to the /photos folder" : "Photos appear here automatically"));
-  text(c, FONT_SM, W / 2, bot - 14, hint, T_MUTED, AL_CENTER);
+  text(c, FONT_XS, W / 2, bot - 12, "NEXRAD via Iowa Environmental Mesonet (US only)", T_DIM, AL_CENTER);
+  uiNav(c, m);
+}
+
+// ----------------------------------------------------------------------------
+// AC (Home Assistant climate entity)
+// ----------------------------------------------------------------------------
+// Full-height page above the nav bar: radial thermostat dial in the middle, HVAC
+// mode buttons and fan-speed buttons around it. The layout depends on how many
+// modes / fan speeds the entity offers, so the counts are part of the layout key.
+struct AcLayout {
+  Rect dial;                    // region re-rendered while the set point changes
+  Rect minus, plus;             // round -/+ buttons in the dial's bottom gap
+  Rect mode[AC_MAX_MODES];
+  Rect fan[AC_MAX_FANS];
+  int nModes, nFans;
+  float cx, cy, r;
+};
+static constexpr float AC_ARC_START = 225.0f;   // degrees, 0 = +x, counter-clockwise; min value
+static constexpr float AC_ARC_SWEEP = 270.0f;   // clockwise sweep to the max value
+static constexpr float AC_ARC_W = 12.0f;
+
+static AcLayout acLayout(int W, int H, int nModes, int nFans) {
+  AcLayout L;
+  L.nModes = nModes < 0 ? 0 : (nModes > AC_MAX_MODES ? AC_MAX_MODES : nModes);
+  L.nFans = nFans < 0 ? 0 : (nFans > AC_MAX_FANS ? AC_MAX_FANS : nFans);
+  int bodyH = H - UI_NAV_H;
+  for (int i = 0; i < AC_MAX_MODES; ++i) L.mode[i] = {0, 0, 0, 0};
+  for (int i = 0; i < AC_MAX_FANS; ++i) L.fan[i] = {0, 0, 0, 0};
+  if (uiLandscape(W)) {
+    L.cx = W * 0.5f; L.cy = 100; L.r = 80;
+    // Columns are centred vertically; pitch shrinks only when all six modes are present.
+    auto column = [&](Rect *out, int n, int x) {
+      if (n <= 0) return;
+      int avail = bodyH - 12, pitch = avail / n; if (pitch > 40) pitch = 40;
+      int h = pitch - 4, y0 = 6 + (avail - pitch * n) / 2 + 2;
+      for (int i = 0; i < n; ++i) out[i] = {x, y0 + i * pitch, 60, h};
+    };
+    column(L.mode, L.nModes, 5);
+    column(L.fan, L.nFans, W - 65);
+  } else {
+    // Buttons stack up from the nav bar in rows of 3 (fans fit one row when there
+    // are 4 or fewer); the dial takes whatever height is left, up to r = 78.
+    int gap = 4, x0 = 6, w = W - 12, pitch = 33, bh = 29;
+    int bw = (w - 2 * gap) / 3;
+    int modeRows = (L.nModes + 2) / 3;
+    bool fanOneRow = L.nFans <= 4;
+    int fanRows = L.nFans == 0 ? 0 : (fanOneRow ? 1 : (L.nFans + 2) / 3);
+    int top = bodyH - 4 - (modeRows + fanRows) * pitch;
+    for (int i = 0; i < L.nModes; ++i) L.mode[i] = {x0 + (i % 3) * (bw + gap), top + (i / 3) * pitch, bw, bh};
+    int fy = top + modeRows * pitch;
+    if (fanOneRow) {
+      int fw = L.nFans ? (w - (L.nFans - 1) * gap) / L.nFans : 0;
+      for (int i = 0; i < L.nFans; ++i) L.fan[i] = {x0 + i * (fw + gap), fy, fw, bh};
+    } else {
+      for (int i = 0; i < L.nFans; ++i) L.fan[i] = {x0 + (i % 3) * (bw + gap), fy + (i / 3) * pitch, bw, bh};
+    }
+    // dial spans cy-r-8 .. cy+0.86r+16 (bottom of the -/+ buttons)
+    float r = (top - 4 - 24) / 1.86f; if (r > 78) r = 78;
+    L.r = r; L.cx = W * 0.5f; L.cy = r + 8;
+  }
+  int ext = (int)(L.r + AC_ARC_W * 0.5f + 6);
+  L.dial = {(int)L.cx - ext, (int)L.cy - ext, 2 * ext, 2 * ext};
+  if (L.dial.y < 0) { L.dial.h += L.dial.y; L.dial.y = 0; }
+  int by = (int)(L.cy + L.r * 0.86f) - 14;
+  L.minus = {(int)L.cx - 46, by, 30, 30};
+  L.plus  = {(int)L.cx + 16, by, 30, 30};
+  return L;
+}
+static inline AcLayout acLayout(int W, int H, const Climate *ac) {
+  return acLayout(W, H, ac ? ac->modeCount : 0, ac ? ac->fanCount : 0);
+}
+
+static inline float acFrac(const Climate &a, float v) {
+  float span = a.maxT - a.minT; if (span <= 0) return 0;
+  return clamp01((v - a.minT) / span);
+}
+static inline float acAngle(float frac) { return (AC_ARC_START - frac * AC_ARC_SWEEP) * 0.017453293f; }
+
+// Is (x,y) on the dial ring (the draggable part)?
+static inline bool acDialHit(const AcLayout &L, int x, int y) {
+  float dx = x - L.cx, dy = y - L.cy, d = sqrtf(dx * dx + dy * dy);
+  if (fabsf(d - L.r) > 22.0f) return false;   // check the -/+ buttons first; they sit inside this band
+  float ang = atan2f(-dy, dx) * 57.29578f;
+  float t = fmodf(AC_ARC_START - ang + 720.0f, 360.0f);
+  return t <= AC_ARC_SWEEP + 12.0f || t >= 348.0f;   // ignore the open gap at the bottom
+}
+// Touch position -> set point (snapped to the entity's step). Touches in the bottom
+// gap snap to the nearest end of the sweep.
+static float acValueAt(const AcLayout &L, const Climate &a, int x, int y) {
+  float ang = atan2f(L.cy - y, x - L.cx) * 57.29578f;            // y up
+  float t = fmodf(AC_ARC_START - ang + 720.0f, 360.0f);           // degrees clockwise from the min end
+  float f = t <= AC_ARC_SWEEP ? t / AC_ARC_SWEEP : (t < AC_ARC_SWEEP + (360.0f - AC_ARC_SWEEP) * 0.5f ? 1.0f : 0.0f);
+  float v = a.minT + f * (a.maxT - a.minT), st = a.step > 0 ? a.step : 1.0f;
+  v = a.minT + roundf((v - a.minT) / st) * st;
+  return v < a.minT ? a.minT : (v > a.maxT ? a.maxT : v);
+}
+
+static bool acIs(const char *s, const char *k) { return s && strcmp(s, k) == 0; }
+static Col acModeColor(const char *mode) {
+  if (acIs(mode, "cool")) return T_CYAN;
+  if (acIs(mode, "heat")) return T_ORANGE;
+  if (acIs(mode, "dry")) return T_YELLOW;
+  if (acIs(mode, "fan_only")) return T_TEAL;
+  if (acIs(mode, "auto") || acIs(mode, "heat_cool")) return T_VIOLET;
+  return T_DIM;
+}
+static Col acModeColor2(const char *mode) {
+  if (acIs(mode, "cool")) return T_BLUE;
+  if (acIs(mode, "heat")) return T_RED;
+  if (acIs(mode, "dry")) return T_ORANGE;
+  if (acIs(mode, "fan_only")) return T_CYAN;
+  if (acIs(mode, "auto") || acIs(mode, "heat_cool")) return T_BLUE;
+  return T_DIM;
+}
+static const char *acModeLabel(const char *m) {
+  if (acIs(m, "off")) return "OFF";
+  if (acIs(m, "cool")) return "COOL";
+  if (acIs(m, "heat")) return "HEAT";
+  if (acIs(m, "dry")) return "DRY";
+  if (acIs(m, "fan_only")) return "FAN";
+  if (acIs(m, "auto")) return "AUTO";
+  if (acIs(m, "heat_cool")) return "H/C";
+  return m;
+}
+// "medium" -> "MED", otherwise upper-case, at most 6 characters.
+static void acFanLabel(char *o, size_t n, const char *f) {
+  if (!strcasecmp(f, "medium") || !strcasecmp(f, "mid") || !strcasecmp(f, "middle")) { snprintf(o, n, "MED"); return; }
+  size_t i = 0;
+  for (; f[i] && i < 6 && i + 1 < n; ++i) o[i] = (f[i] >= 'a' && f[i] <= 'z') ? f[i] - 32 : (f[i] == '_' ? ' ' : f[i]);
+  o[i] = 0;
+}
+static const char *acActionLabel(const Climate &a) {
+  const char *s = a.hvacAction;
+  if (acIs(s, "cooling")) return "COOLING";
+  if (acIs(s, "heating")) return "HEATING";
+  if (acIs(s, "drying")) return "DRYING";
+  if (acIs(s, "fan")) return "FAN";
+  if (acIs(s, "idle")) return "IDLE";
+  if (acIs(s, "off") || acIs(a.hvacMode, "off")) return "OFF";
+  if (acIs(a.hvacMode, "cool")) return "COOL";
+  if (acIs(a.hvacMode, "heat")) return "HEAT";
+  if (acIs(a.hvacMode, "dry")) return "DRY";
+  if (acIs(a.hvacMode, "fan_only")) return "FAN ONLY";
+  if (acIs(a.hvacMode, "auto") || acIs(a.hvacMode, "heat_cool")) return "AUTO";
+  return "";
+}
+
+// --- small mode / fan glyphs (about 14 px) ---
+static void acIconPower(Canvas &c, float cx, float cy, Col col) {
+  arcStroke(c, cx, cy, 5.2f, 2.20f, 2.20f + 4.88f, 1.7f, col, col);   // open at the top
+  capsule(c, cx, cy - 7.2f, cx, cy - 1.8f, 1.7f, col);
+}
+static void acIconSnow(Canvas &c, float cx, float cy, Col col) {
+  for (int k = 0; k < 3; ++k) {
+    float a = k * 1.0471976f + 1.5707963f, dx = cosf(a) * 6.2f, dy = sinf(a) * 6.2f;
+    capsule(c, cx - dx, cy - dy, cx + dx, cy + dy, 1.5f, col);
+    for (int s = -1; s <= 1; s += 2) {                    // little barbs near both ends
+      float ex = cx + s * dx * 0.62f, ey = cy + s * dy * 0.62f;
+      float b1 = a + 0.75f, b2 = a - 0.75f;
+      capsule(c, ex, ey, ex + s * cosf(b1) * 2.4f, ey + s * sinf(b1) * 2.4f, 1.2f, col);
+      capsule(c, ex, ey, ex + s * cosf(b2) * 2.4f, ey + s * sinf(b2) * 2.4f, 1.2f, col);
+    }
+  }
+}
+static void acIconFlame(Canvas &c, float cx, float cy, Col col) {
+  disc(c, cx, cy + 2.6f, 4.4f, col);
+  float tri[6] = {cx - 4.2f, cy + 1.6f, cx + 4.2f, cy + 1.6f, cx + 0.8f, cy - 7.5f};
+  fillPoly(c, tri, 3, col);
+  disc(c, cx + 0.2f, cy + 3.4f, 1.9f, mk(20, 40, 64));
+}
+static void acIconFan(Canvas &c, float cx, float cy, Col col) {
+  for (int k = 0; k < 3; ++k) {
+    float a = k * 2.0943951f + 0.35f;
+    float ex = cx + cosf(a) * 5.6f, ey = cy - sinf(a) * 5.6f;
+    float ox = cosf(a + 0.9f) * 1.6f, oy = -sinf(a + 0.9f) * 1.6f;
+    capsule(c, cx + ox * 0.3f, cy + oy * 0.3f, ex + ox, ey + oy, 3.4f, col);
+  }
+  disc(c, cx, cy, 2.0f, mk(20, 40, 64));
+  disc(c, cx, cy, 1.0f, col);
+}
+static void acModeIcon(Canvas &c, const char *m, float cx, float cy, Col col) {
+  if (acIs(m, "off")) acIconPower(c, cx, cy, col);
+  else if (acIs(m, "cool")) acIconSnow(c, cx, cy, col);
+  else if (acIs(m, "heat")) acIconFlame(c, cx, cy, col);
+  else if (acIs(m, "dry")) iconDrop(c, cx, cy + 1.5f, 4.4f, col);
+  else if (acIs(m, "fan_only")) acIconFan(c, cx, cy, col);
+  else textMid(c, FONT_SMB, (int)cx, (int)cy, "A", col);
+}
+// Fan-speed glyph: rising bars (1-5 lit) for named speeds, a fan for auto/unknown.
+static int acFanLevel(const char *f) {
+  if (!strcasecmp(f, "silent") || !strcasecmp(f, "quiet")) return 1;
+  if (!strcasecmp(f, "low")) return 2;
+  if (!strcasecmp(f, "medium") || !strcasecmp(f, "mid") || !strcasecmp(f, "middle")) return 3;
+  if (!strcasecmp(f, "high")) return 4;
+  if (!strcasecmp(f, "full") || !strcasecmp(f, "turbo") || !strcasecmp(f, "max") || !strcasecmp(f, "strong")) return 5;
+  return 0;
+}
+static void acFanIcon(Canvas &c, const char *f, float cx, float cy, Col col, Col dim) {
+  int lvl = acFanLevel(f);
+  if (!lvl) { acIconFan(c, cx, cy, col); return; }
+  for (int i = 0; i < 5; ++i) {
+    float h = 3.0f + i * 2.2f;
+    fillRRect(c, cx - 7.0f + i * 3.0f, cy + 6.0f - h, 2.2f, h, 0.8f, i < lvl ? col : dim);
+  }
+}
+
+// Button with a glyph on the left and a label to its right (or stacked when tall/narrow).
+static void acChip(Canvas &c, const Rect &r, bool active, const char *label, Col accent, int kind, const char *key) {
+  if (!c.hitsY(r.y, r.y + r.h)) return;
+  uiButton(c, r, "", active ? BTN_ACTIVE : BTN_NORMAL);
+  if (active) fillRRectV(c, r.x + 3, r.y + 5, 2.5f, r.h - 10, 1.2f, accent, lerpCol(accent, mk(0, 0, 0), 0.3f));
+  Col ic = active ? accent : T_MUTED, tc = active ? T_TEXT : T_MUTED;
+  int lw = textWidth(FONT_XS, label), gw = 14, gap = 5;
+  int x0 = r.x + (r.w - (gw + gap + lw)) / 2;
+  float gx = x0 + gw * 0.5f, gy = r.y + r.h * 0.5f;
+  if (kind == 0) acModeIcon(c, key, gx, gy, ic);
+  else acFanIcon(c, key, gx, gy, ic, mk(52, 76, 104));
+  text(c, FONT_XS, x0 + gw + gap, r.y + r.h / 2 + 4, label, tc);
+}
+
+static void acRoundBtn(Canvas &c, const Rect &r, bool plus, bool enabled) {
+  if (!c.hitsY(r.y, r.y + r.h)) return;
+  float cx = r.x + r.w * 0.5f, cy = r.y + r.h * 0.5f, rr = r.w * 0.5f - 1;
+  discV(c, cx, cy, rr, T_PANEL2_T, T_PANEL2_B);
+  ring(c, cx, cy, rr, mk(62, 98, 134), 255, 1.0f);
+  Col col = enabled ? T_TEXT : T_DIM;
+  capsule(c, cx - 5.5f, cy, cx + 5.5f, cy, 2.0f, col);
+  if (plus) capsule(c, cx, cy - 5.5f, cx, cy + 5.5f, 2.0f, col);
+}
+
+static void acFmtTemp(char *o, size_t n, const Climate &a, float v, bool deg) {
+  if (isnan(v)) { snprintf(o, n, "--"); return; }
+  bool half = a.step > 0 && a.step < 1.0f;
+  if (half) snprintf(o, n, deg ? "%.1f" S_DEG : "%.1f", v);
+  else snprintf(o, n, deg ? "%d" S_DEG : "%d", (int)lroundf(v));
+}
+
+static void acDial(Canvas &c, const UiModel &m, const AcLayout &L) {
+  const Climate &a = *m.ac;
+  float cx = L.cx, cy = L.cy, R = L.r;
+  if (!c.hitsY((int)(cy - R - 10), (int)(cy + R + 12))) return;
+  bool off = acIs(a.hvacMode, "off") || !a.valid;
+  bool hasTarget = a.valid && !isnan(a.target) && !off;
+  Col cA = acModeColor(a.hvacMode), cB = acModeColor2(a.hvacMode);
+  // soft mode-coloured glow inside the dial
+  if (!off) glow(c, cx, cy, 10, R - 4, cA, 0.10f);
+  disc(c, cx, cy, R - AC_ARC_W * 0.5f - 5, mk(10, 22, 40), 200);
+  ring(c, cx, cy, R - AC_ARC_W * 0.5f - 5, mk(34, 60, 90), 255, 1.0f);
+  // track + active arc
+  float a0 = acAngle(0), a1 = acAngle(1);
+  arcStroke(c, cx, cy, R, a0, a1, AC_ARC_W, mk(30, 50, 76), mk(30, 50, 76));
+  if (hasTarget) {
+    float f = acFrac(a, a.target), ak = acAngle(f);
+    if (f > 0.004f) arcStroke(c, cx, cy, R, a0, ak, AC_ARC_W, lerpCol(cB, mk(20, 40, 70), 0.25f), cA);
+    // room temperature marker on the track
+    if (!isnan(a.current)) {
+      float ac = acAngle(acFrac(a, a.current));
+      float mx = cx + cosf(ac) * R, my = cy - sinf(ac) * R;
+      disc(c, mx, my, 3.4f, mk(12, 26, 44));
+      ring(c, mx, my, 3.4f, T_TEXT, 255, 1.4f);
+    }
+    float kx = cx + cosf(ak) * R, ky = cy - sinf(ak) * R;
+    glow(c, kx, ky, 4, 16, cA, 0.45f);
+    disc(c, kx, ky, 9.0f, mk(12, 26, 44));
+    discV(c, kx, ky, 7.6f, mk(255, 255, 255), mk(206, 224, 242));
+  } else if (a.valid && !isnan(a.current)) {
+    float ac = acAngle(acFrac(a, a.current));
+    float mx = cx + cosf(ac) * R, my = cy - sinf(ac) * R;
+    disc(c, mx, my, 3.4f, mk(12, 26, 44));
+    ring(c, mx, my, 3.4f, T_MUTED, 255, 1.4f);
+  }
+  // centre read-out
+  char b[24];
+  if (a.name[0] && R >= 75) textFit(c, FONT_XS, (int)cx, (int)cy - 46, a.name, T_DIM, (int)(R * 1.25f), AL_CENTER);
+  const char *act = a.valid ? acActionLabel(a) : "";
+  if (act[0]) text(c, FONT_XS, (int)cx, (int)cy - 30, act, off ? T_MUTED : cA, AL_CENTER, 255, 1);
+  int base = (int)cy + 20;
+  if (hasTarget) {
+    acFmtTemp(b, sizeof(b), a, a.target, false);
+    int tw = textWidth(FONT_HUGE, b), uw = textWidth(FONT_LG, a.unitF ? S_DEG "F" : S_DEG "C");
+    int x0 = (int)cx - (tw + 2 + uw) / 2;
+    textGrad(c, FONT_HUGE, x0, base, b, mk(255, 255, 255), mk(200, 226, 255));
+    text(c, FONT_LG, x0 + tw + 2, base - 20, a.unitF ? S_DEG "F" : S_DEG "C", mk(190, 224, 255));
+  } else if (a.valid) {
+    text(c, FONT_XL, (int)cx, base - 8, off ? "OFF" : acModeLabel(a.hvacMode), off ? T_MUTED : cA, AL_CENTER);
+  } else {
+    arcStroke(c, cx, cy - 2, 13, 0.4f + m.phase, 0.4f + m.phase + 4.2f, 3.2f, AURORA_L, AURORA_R, 255);
+  }
+  // status line: room temperature, or why there is none
+  if (!a.configured) textFit(c, FONT_SM, (int)cx, base + 22, "Add AuroraSecrets.h", T_ORANGE, (int)(R * 1.5f), AL_CENTER);
+  else if (a.err[0]) textFit(c, FONT_SM, (int)cx, base + 22, a.err, T_ORANGE, (int)(R * 1.5f), AL_CENTER);
+  else if (!a.valid) text(c, FONT_SM, (int)cx, base + 22, "Connecting...", T_MUTED, AL_CENTER);
+  else {
+    char t[16]; acFmtTemp(t, sizeof(t), a, a.current, true);
+    snprintf(b, sizeof(b), "Currently %s", t);
+    text(c, FONT_SM, (int)cx, base + 22, b, mk(176, 200, 226), AL_CENTER);
+  }
+  acRoundBtn(c, L.minus, false, hasTarget && a.target > a.minT);
+  acRoundBtn(c, L.plus, true, hasTarget && a.target < a.maxT);
+}
+
+static void pageAc(Canvas &c, const UiModel &m) {
+  uiBackground(c);
+  static const Climate empty;
+  UiModel mm = m; if (!mm.ac) mm.ac = &empty;
+  const Climate &a = *mm.ac;
+  AcLayout L = acLayout(c.W, c.H, &a);
+  acDial(c, mm, L);
+  for (int i = 0; i < L.nModes; ++i)
+    acChip(c, L.mode[i], acIs(a.modes[i], a.hvacMode), acModeLabel(a.modes[i]), acModeColor(a.modes[i]), 0, a.modes[i]);
+  for (int i = 0; i < L.nFans; ++i) {
+    char lb[8]; acFanLabel(lb, sizeof(lb), a.fans[i]);
+    acChip(c, L.fan[i], acIs(a.fans[i], a.fanMode), lb, T_CYAN, 1, a.fans[i]);
+  }
+  if (uiLandscape(c.W)) {                     // column captions in the top corners
+    if (L.nModes && L.mode[0].y >= 12) text(c, FONT_XXS, L.mode[0].x + L.mode[0].w / 2, L.mode[0].y - 3, "MODE", T_DIM, AL_CENTER, 255, 1);
+    if (L.nFans && L.fan[0].y >= 12) text(c, FONT_XXS, L.fan[0].x + L.fan[0].w / 2, L.fan[0].y - 3, "FAN", T_DIM, AL_CENTER, 255, 1);
+  }
   uiNav(c, m);
 }
 
@@ -794,10 +1204,21 @@ static void pageSettingsMain(Canvas &c, const UiModel &m) {
   uiSlider(c, L.brTrack.x + 8, L.brTrack.y + L.brTrack.h / 2, L.brTrack.w - 16, (m.brightness - 10) / 90.0f, T_YELLOW, T_ORANGE);
   snprintf(b, sizeof(b), "%d%%", m.brightness);
   text(c, FONT_SMB, L.brValue.x + L.brValue.w, L.brValue.y + L.brValue.h / 2 + 5, b, T_TEXT, AL_RIGHT);
-  uiToggle(c, L.photos, wide ? "Photo tab in cycle" : "Photo tab", m.photoEnabled);
-  uiButton(c, L.rescan, "RESCAN SD");
-  uiButton(c, L.mouse, wide ? "MOUSE WIGGLER" : "MOUSE", m.mouseEnabled ? BTN_ACTIVE : BTN_NORMAL);
-  uiButton(c, L.cal, wide ? "CALIBRATE TOUCH" : "CALIBRATE");
+  { static const char *const rl[] = {"Radar tab in cycle", "Radar tab", "Radar", nullptr};
+    static const char *const hl[] = {"Home Assistant A/C", "Home Asst", "HA", nullptr};
+    uiToggleFit(c, L.radar, rl, m.radarEnabled);
+    uiToggleFit(c, L.ha, hl, m.haEnabled); }
+  { const char *rl = "REFRESH RADAR";
+    uiButton(c, L.radarRefresh, rl, BTN_NORMAL, textWidth(FONT_SMB, rl) <= L.radarRefresh.w - 12 ? FONT_SMB : FONT_XS); }
+  bool roomy = L.mouse.w >= 130;
+  uiButton(c, L.mouse, roomy ? "MOUSE WIGGLER" : "MOUSE", m.mouseEnabled ? BTN_ACTIVE : BTN_NORMAL);
+  uiButton(c, L.cal, roomy ? "CALIBRATE TOUCH" : "CALIBRATE");
+  { // page auto-cycle interval
+    char d[12]; uiFmtDuration(d, sizeof(d), m.cycleSec);
+    if (L.cycLabel) { uiLabel(c, 8, L.cycValue.y + L.cycValue.h / 2, "Page time"); snprintf(b, sizeof(b), "%s", d); }
+    else snprintf(b, sizeof(b), "%s/page", d);
+    uiStepper(c, L.cycMinus, L.cycPlus, L.cycValue, b);
+  }
   uiNav(c, m);
 }
 
@@ -925,7 +1346,8 @@ static void uiDrawPage(Canvas &c, void *ctx) {
     case PAGE_DAILY: pageDaily(c, m); break;
     case PAGE_SUN: pageSun(c, m); break;
     case PAGE_TIME: pageTime(c, m); break;
-    case PAGE_PHOTO: pagePhoto(c, m); break;
+    case PAGE_RADAR: pageRadar(c, m); break;
+    case PAGE_AC: pageAc(c, m); break;
     case PAGE_SETTINGS:
       switch (m.sview) {
         case SETTINGS_MAIN: pageSettingsMain(c, m); break;

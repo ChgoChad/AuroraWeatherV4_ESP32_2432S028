@@ -1,5 +1,5 @@
 /*
- * Aurora Weather V4.2.1 - ESP32-2432S028 / TPM408 2.8" Touch
+ * Aurora Weather V4.3.0 - ESP32-2432S028 / TPM408 2.8" Touch
  *
  * V4 is a graphics/UX release of V3.18.x.  All of the hard-won hardware
  * behaviour (software-SPI TFT + touch, clean-boot Wi-Fi flow, BLE coexistence,
@@ -13,9 +13,13 @@
  *   - Layout shared by drawing and touch code (AuroraUI.h) - what you see is
  *     what you can tap; Settings no longer collides with the nav bar.
  *   - Fixed-size char buffers instead of heap Strings in the weather model.
- *   - V4.1: the PIC tab is part of the normal page cycle. Each time the cycle lands
- *     on it, the next photo (alphabetical order) is shown for the same dwell time
- *     as every other tab. Settings > "Photo tab" decides whether PIC is in the cycle.
+ *   - The RADAR tab (replaces the V4.1 photo tab) loops the last hour of NEXRAD
+ *     radar around the saved location. Frames come from the Iowa Environmental
+ *     Mesonet, are cached on the SD card, and the tab joins the page cycle once
+ *     frames exist. Settings > "Radar tab" decides whether it is in the cycle.
+ *   - V4.3: tapping NOW / 24H / 7D / SUN / TIME opens an AC page that controls a
+ *     Home Assistant climate entity (dial, HVAC modes, fan speed). Configure it in
+ *     AuroraSecrets.h; the page returns to the weather after 60 s untouched.
  *
  * Target hardware (common ESP32-2432S028R / CYD 2.8):
  *   ESP32-WROOM-32, 4 MB flash, no PSRAM
@@ -28,6 +32,8 @@
  *   - GFX Library for Arduino (moononournation)
  *   - ArduinoJson (Benoit Blanchon) 7.x
  *   - JPEGDEC (Larry Bank / bitbank2)
+ *   - PNGdec (Larry Bank / bitbank2)   - RADAR tab
+ *   - NimBLE-Arduino (h2zero) 2.x      - Bluetooth mouse
  *
  * ESP32 Arduino core: 3.x recommended.
  * Board selection: "ESP32 Dev Module", Flash 4 MB, Default 4 MB partition scheme.
@@ -55,6 +61,9 @@
 #include "TouchTypes.h"
 #include "AuroraTypes.h"
 #include "AuroraSplash.h"
+// PNGdec bundles zlib, whose `local` macro breaks NimBLE headers: include it last.
+#include <PNGdec.h>
+#undef local
 
 // -----------------------------------------------------------------------------
 // Board pin map - common ESP32-2432S028R / 2.8" CYD
@@ -112,7 +121,7 @@ void savePendingWiFiScanForReboot();
 // -----------------------------------------------------------------------------
 
 static constexpr char APP_NAMESPACE[] = "aurora3";
-static constexpr char FW_VERSION[] = "4.2.1";
+static constexpr char FW_VERSION[] = "4.3.0";
 static constexpr float DEFAULT_LAT = 32.4829f;
 static constexpr float DEFAULT_LON = -96.9944f;
 static constexpr char DEFAULT_LOCATION[] = "Midlothian, TX";
@@ -120,14 +129,17 @@ static constexpr uint8_t DEFAULT_ROTATION = 1;  // landscape 320x240
 static constexpr uint8_t DEFAULT_BRIGHTNESS = 65;
 static constexpr uint16_t DEFAULT_PHOTO_INTERVAL_MIN = 10;
 static constexpr uint16_t DEFAULT_PHOTO_DURATION_SEC = 20;
-static constexpr bool DEFAULT_PHOTO_ENABLED = true;
+static constexpr bool DEFAULT_RADAR_ENABLED = true;
 static constexpr bool DEFAULT_MOUSE_ENABLED = false;
 static constexpr uint16_t DEFAULT_MOUSE_MIN_SEC = 10;
 static constexpr uint16_t DEFAULT_MOUSE_MAX_SEC = 120;
 static constexpr uint8_t DEFAULT_MOUSE_MOVE_MAX = 3;
 static constexpr uint32_t WEATHER_REFRESH_MS = 15UL * 60UL * 1000UL;
 static constexpr uint32_t WEATHER_RETRY_MS = 60UL * 1000UL;
-static constexpr uint32_t WEATHER_PAGE_CYCLE_MS = 15UL * 1000UL;
+// Auto-cycle dwell time per tab; adjustable on the Settings page, these are the allowed steps.
+static constexpr uint16_t DEFAULT_PAGE_CYCLE_SEC = 15;
+static constexpr uint16_t PAGE_CYCLE_STEPS[] = {5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 300, 600};
+static constexpr int PAGE_CYCLE_STEP_COUNT = sizeof(PAGE_CYCLE_STEPS) / sizeof(PAGE_CYCLE_STEPS[0]);
 static constexpr uint32_t WIFI_RETRY_MS = 30UL * 1000UL;
 
 // The NOW page icon (sun rays, drifting clouds, falling rain/snow) animates by
@@ -144,6 +156,19 @@ static constexpr uint32_t ICON_ANIM_MS = 120;
 static constexpr uint32_t SD_MIN_BLOCK_BLE   = 12288;   // largest free block needed to (re)mount while BLE runs
 static constexpr uint32_t SCAN_MIN_BLOCK     = 6144;    // directory scan needs file handles + Strings
 static constexpr uint32_t WEATHER_MIN_BLOCK  = 24576;   // HTTPS/TLS cannot start below this
+static constexpr uint32_t RADAR_MIN_BLOCK_PNG = 52000;  // PNGdec object (~46 KB incl. 32 KB zlib window) + slack
+
+// Radar tab (see the radar section below). RADAR_FRAMES / RADAR_STEP_MIN /
+// RADAR_SPAN_MI live in AuroraTypes.h because the UI shows them too.
+static constexpr int RADAR_CROP = 62;              // radmap.php title/logo banner rows
+static constexpr int RADAR_LAG_MIN = 10;           // the national composite runs a few minutes behind
+static constexpr uint32_t RADAR_CHECK_MS = 60UL * 1000UL;    // how often to look for a new frame
+static constexpr uint32_t RADAR_RETRY_MS = 60UL * 1000UL;    // back-off after a failed download
+static constexpr uint32_t RADAR_FRAME_MS = 500;              // playback speed
+static constexpr uint32_t RADAR_HOLD_MS = 2000;              // pause on the newest frame
+static constexpr char RADAR_DIR[] = "/radar";
+static constexpr char RADAR_TMP_PNG[] = "/radar/dl.tmp";
+static constexpr char RADAR_TMP_RAW[] = "/radar/cv.tmp";
 
 String wifiSsid;
 String wifiPass;
@@ -161,7 +186,20 @@ bool fahrenheit = true;
 bool mph = true;
 uint8_t displayRotation = DEFAULT_ROTATION;
 uint8_t brightness = DEFAULT_BRIGHTNESS;
-bool photoEnabled = DEFAULT_PHOTO_ENABLED;
+bool radarEnabled = DEFAULT_RADAR_ENABLED;
+bool haEnabled = true;              // Home Assistant AC page (Settings switch)
+bool radarAnimate = true;           // RADAR tab loops the last hour; false = newest frame only
+uint16_t pageCycleSec = DEFAULT_PAGE_CYCLE_SEC;
+
+// Move pageCycleSec one step up (dir>0) or down (dir<0) through PAGE_CYCLE_STEPS.
+// Works from any saved value, even one that isn't on the list.
+void stepPageCycle(int dir) {
+  if(dir > 0) {
+    for(int i=0;i<PAGE_CYCLE_STEP_COUNT;i++) if(PAGE_CYCLE_STEPS[i] > pageCycleSec) { pageCycleSec = PAGE_CYCLE_STEPS[i]; return; }
+  } else {
+    for(int i=PAGE_CYCLE_STEP_COUNT-1;i>=0;i--) if(PAGE_CYCLE_STEPS[i] < pageCycleSec) { pageCycleSec = PAGE_CYCLE_STEPS[i]; return; }
+  }
+}
 // V4.1: the PIC tab is part of the normal page cycle, so the three values below
 // (interval/duration/shuffle) are legacy. They are still stored so older saved
 // settings and downgrades keep working, but nothing reads them any more.
@@ -573,7 +611,10 @@ void saveConfig() {
   prefs.putString("pass", wifiPass);
   prefs.putUChar("rot", displayRotation);
   prefs.putUChar("bright", brightness);
-  prefs.putBool("photo", photoEnabled);
+  prefs.putBool("photo", radarEnabled);   // key kept from the old PIC tab
+  prefs.putBool("ranim", radarAnimate);
+  prefs.putBool("ha", haEnabled);
+  prefs.putUShort("cyc", pageCycleSec);
   prefs.putUShort("pint", photoIntervalMin);
   prefs.putUShort("pdur", photoDurationSec);
   prefs.putBool("pshuf", photoShuffle);
@@ -597,7 +638,10 @@ void loadConfig() {
   wifiPass = prefs.getString("pass", "");
   displayRotation = prefs.getUChar("rot", DEFAULT_ROTATION) & 3;
   brightness = constrain((int)prefs.getUChar("bright", DEFAULT_BRIGHTNESS), 10, 100);
-  photoEnabled = prefs.getBool("photo", DEFAULT_PHOTO_ENABLED);
+  radarEnabled = prefs.getBool("photo", DEFAULT_RADAR_ENABLED);
+  radarAnimate = prefs.getBool("ranim", true);
+  haEnabled = prefs.getBool("ha", true);
+  pageCycleSec = constrain((int)prefs.getUShort("cyc", DEFAULT_PAGE_CYCLE_SEC), (int)PAGE_CYCLE_STEPS[0], (int)PAGE_CYCLE_STEPS[PAGE_CYCLE_STEP_COUNT-1]);
   photoIntervalMin = constrain((int)prefs.getUShort("pint", DEFAULT_PHOTO_INTERVAL_MIN), 1, 120);
   photoDurationSec = constrain((int)prefs.getUShort("pdur", DEFAULT_PHOTO_DURATION_SEC), 5, 300);
   photoShuffle = prefs.getBool("pshuf", true);
@@ -929,80 +973,17 @@ void startClockFromCachedTimezone() {
 }
 
 // -----------------------------------------------------------------------------
-// SD card and JPEG photos
+// SD card, splash JPEG, and the RADAR tab frame cache
 // -----------------------------------------------------------------------------
 
-static constexpr int MAX_PHOTOS = 32;
-String photoFiles[MAX_PHOTOS];
-int photoCount = 0;
-int photoIndex = -1;
 bool sdReady = false;
-JPEGDEC jpeg;
-File jpegFile;
+JPEGDEC jpeg;                 // startup splash only (decoded from flash)
 
-void *jpegOpen(const char *filename, int32_t *size) {
-  jpegFile = SD.open(filename, FILE_READ);
-  if (!jpegFile) { *size = 0; return nullptr; }
-  *size = jpegFile.size();
-  return &jpegFile;
-}
-void jpegClose(void *handle) { if (jpegFile) jpegFile.close(); }
-int32_t jpegRead(JPEGFILE *handle, uint8_t *buffer, int32_t length) {
-  return jpegFile ? jpegFile.read(buffer, length) : 0;
-}
-int32_t jpegSeek(JPEGFILE *handle, int32_t position) {
-  return jpegFile ? jpegFile.seek(position) : 0;
-}
 int jpegDraw(JPEGDRAW *pDraw) {
   // V3.17.9: panel inversion is handled globally by the ILI9341 controller.
   // Draw JPEGDEC's RGB565 data unchanged using the supported big-endian path.
   gfx->draw16bitBeRGBBitmap(pDraw->x, pDraw->y, pDraw->pPixels, pDraw->iWidth, pDraw->iHeight);
   return 1;
-}
-
-bool isJpegName(String name) {
-  name.toLowerCase();
-  return name.endsWith(".jpg") || name.endsWith(".jpeg");
-}
-
-// Alphabetical order makes "In sequence" mode predictable.
-static void sortPhotos() {
-  for (int i = 1; i < photoCount; ++i) {
-    String key = photoFiles[i];
-    int j = i - 1;
-    while (j >= 0 && photoFiles[j].compareTo(key) > 0) { photoFiles[j + 1] = photoFiles[j]; --j; }
-    photoFiles[j + 1] = key;
-  }
-}
-
-void scanPhotos() {
-  if (!sdReady) { photoCount = 0; return; }
-  if (ESP.getMaxAllocHeap() < SCAN_MIN_BLOCK) {
-    // Keep the list from before BLE started rather than risk an out-of-memory abort.
-    Serial.printf("SD photo scan skipped: low memory (largest block %u); keeping %d photo(s)\n", ESP.getMaxAllocHeap(), photoCount);
-    return;
-  }
-  photoCount = 0;
-  File dir = SD.open("/photos");
-  if (!dir || !dir.isDirectory()) return;
-  File f = dir.openNextFile();
-  while (f && photoCount < MAX_PHOTOS) {
-    if (!f.isDirectory()) {
-      String n = f.name();
-      // V4: skip macOS resource-fork files ("._IMG_0001.jpg") that look like JPEGs but are not.
-      int slash = n.lastIndexOf('/');
-      String base = (slash >= 0) ? n.substring(slash + 1) : n;
-      if (isJpegName(n) && !base.startsWith(".")) {
-        if (!n.startsWith("/")) n = String("/photos/") + n;
-        photoFiles[photoCount++] = n;
-      }
-    }
-    f.close();
-    f = dir.openNextFile();
-  }
-  dir.close();
-  sortPhotos();
-  Serial.printf("SD photo scan: %d JPEG(s)\n", photoCount);
 }
 
 // Cheap health check of an existing mount (opens the root directory).
@@ -1018,21 +999,15 @@ static bool sdStillGood() {
 // V4.1.1: the Bluetooth mouse makes SD mounting fragile (BLE takes ~100 KB of heap,
 // the radio draws current bursts that sag the CYD's weak 3.3 V rail, and 20 MHz
 // SPI is the first thing to fail). So:
-//   * a mount that is still healthy is NEVER torn down - RESCAN just re-reads /photos;
+//   * a mount that is still healthy is NEVER torn down;
 //   * a fresh mount uses a slower clock while BLE is running;
 //   * the card is mounted *before* BLE starts (see serviceBleMouseStart).
 bool initSD() {
   if (bleMouse.isStarted() && ESP.getMaxAllocHeap() < SD_MIN_BLOCK_BLE) {
-    // After BLE starts there is no room to mount or rescan; the card was mounted
-    // and scanned before BLE init. Never tear that mount down.
     Serial.printf("SD: not enough memory to (re)mount while the BLE mouse runs (largest block %u); keeping current state\n", ESP.getMaxAllocHeap());
     return sdReady;
   }
-  if (sdStillGood()) {
-    Serial.printf("SD: mount healthy, rescanning /photos only; heap=%u\n", ESP.getFreeHeap());
-    scanPhotos();
-    return true;
-  }
+  if (sdStillGood()) return true;
 
   const bool ble = bleMouse.isStarted();
   Serial.printf("SD: mounting; BLE=%d heap=%u largest=%u\n", ble ? 1 : 0, ESP.getFreeHeap(), ESP.getMaxAllocHeap());
@@ -1063,9 +1038,8 @@ bool initSD() {
     uint8_t cardType = SD.cardType();
     uint64_t cardMB = SD.cardSize() / (1024ULL * 1024ULL);
     Serial.printf("SD mounted: type=%u size=%llu MB\n", cardType, cardMB);
-    scanPhotos();
+    if (!SD.exists(RADAR_DIR)) SD.mkdir(RADAR_DIR);
   } else {
-    photoCount = 0;
     Serial.printf("SD card mount failed after 4 attempts; BLE=%d heap=%u. "
                   "If this only happens with the mouse on: check USB power / add a 100uF cap on 3V3.\n",
                   ble ? 1 : 0, ESP.getFreeHeap());
@@ -1073,51 +1047,258 @@ bool initSD() {
   return sdReady;
 }
 
-// Draws a photo into the area above the navigation bar (areaH rows). Photos that
-// fit the whole screen are centred in the area; a photo taller than the area but
-// within the screen is top-aligned and the nav bar overlays its bottom edge.
-// Every failure is logged so a "missing" photo can be diagnosed from Serial.
-bool showJpegFit(const String &pathIn, int areaH) {
-  String path = pathIn;                       // copy: a remount below rewrites photoFiles[]
-  if (!sdStillGood()) {
-    if (bleMouse.isStarted() && ESP.getMaxAllocHeap() < SD_MIN_BLOCK_BLE) {
-      Serial.println("Photo: SD mount lost and there is no memory to remount while the mouse is on");
-      return false;
+// ---- Radar ------------------------------------------------------------------
+// Source: Iowa Environmental Mesonet radmap.php (NEXRAD composite + counties +
+// interstates + NWS warning polygons), plain HTTP, US only. Each frame is
+// downloaded once as PNG, converted once into a raw little-endian RGB565 file
+// (banner cropped, location marker stamped in), and then played back by
+// streaming rows from the SD card straight to the panel.
+//
+// radmap.php draws an equirectangular (plain lat/lon) map with equal degrees
+// per pixel on both axes and a 62 px title/logo banner across the top, so we
+// request 62 extra rows, centre the *visible* part on the location, and drop
+// the banner rows while converting.
+
+static bool radarValidTime(time_t t) { return t >= 1700000000; }
+
+static int radarMapW() { return gfx->width(); }
+static int radarMapH() { return gfx->height() - UI_NAV_H; }
+
+time_t radarSlotTs[RADAR_FRAMES];      // wanted frame times (UTC), oldest first
+bool radarSlotHave[RADAR_FRAMES];      // that frame is cached on the card
+int radarCached = 0;                   // how many slots are cached
+time_t radarPlanNewest = 0;            // plan key: newest frame time ...
+int radarPlanW = 0, radarPlanH = 0;    // ... and frame size (rotation)
+bool radarPlaying = false;             // a map frame is on screen
+int radarPlayPos = 0;                  // position among cached frames, 0 = oldest
+uint32_t radarNextFrameAt = 0;
+uint32_t radarFetchNotBefore = 0;
+char radarErr[64] = "";                // sticky problem shown on the info screen ('!' = warning)
+
+static void radarPath(char *out, size_t n, time_t ts) {
+  struct tm u; gmtime_r(&ts, &u);
+  snprintf(out, n, "%s/%04d%02d%02d%02d%02d_%dx%d.raw", RADAR_DIR,
+           u.tm_year + 1900, u.tm_mon + 1, u.tm_mday, u.tm_hour, u.tm_min, radarMapW(), radarMapH());
+}
+
+// Delete every file in /radar that is not one of the wanted frames.
+static void radarCleanup() {
+  if (!sdReady || ESP.getMaxAllocHeap() < SCAN_MIN_BLOCK) return;
+  char keep[RADAR_FRAMES][48];
+  for (int i = 0; i < RADAR_FRAMES; ++i) radarPath(keep[i], sizeof(keep[i]), radarSlotTs[i]);
+  File dir = SD.open(RADAR_DIR);
+  if (!dir || !dir.isDirectory()) { if (dir) dir.close(); return; }
+  String doomed[16]; int nd = 0;
+  for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+    String full = String(RADAR_DIR) + "/" + String(f.name()).substring(String(f.name()).lastIndexOf('/') + 1);
+    bool k = false;
+    for (int i = 0; i < RADAR_FRAMES && !k; ++i) k = (full == keep[i]);
+    if (!k && !f.isDirectory() && nd < 16) doomed[nd++] = full;
+    f.close();
+  }
+  dir.close();
+  for (int i = 0; i < nd; ++i) { SD.remove(doomed[i].c_str()); Serial.printf("Radar: removed old %s\n", doomed[i].c_str()); }
+}
+
+// Work out which frames we want right now and which are already cached.
+// Cheap when nothing changed; re-checks the card when the newest frame time,
+// the frame size or `force` says so.
+static void radarRefreshPlan(bool force = false) {
+  time_t now = time(nullptr);
+  if (!radarValidTime(now) || !sdReady) { if (!sdReady) radarCached = 0; return; }
+  const time_t step = RADAR_STEP_MIN * 60;
+  time_t newest = ((now - RADAR_LAG_MIN * 60) / step) * step;
+  if (!force && newest == radarPlanNewest && radarPlanW == radarMapW() && radarPlanH == radarMapH()) return;
+  bool rollover = (newest != radarPlanNewest) || radarPlanW != radarMapW() || radarPlanH != radarMapH();
+  radarPlanNewest = newest; radarPlanW = radarMapW(); radarPlanH = radarMapH();
+  radarCached = 0;
+  for (int i = 0; i < RADAR_FRAMES; ++i) {
+    radarSlotTs[i] = newest - (time_t)(RADAR_FRAMES - 1 - i) * step;
+    char p[48]; radarPath(p, sizeof(p), radarSlotTs[i]);
+    radarSlotHave[i] = SD.exists(p);
+    if (radarSlotHave[i]) ++radarCached;
+  }
+  if (rollover) radarCleanup();
+}
+
+void radarClearCache() {
+  radarPlanNewest = 0;
+  radarCached = 0;
+  for (int i = 0; i < RADAR_FRAMES; ++i) radarSlotHave[i] = false;
+  radarPlaying = false;
+  radarErr[0] = 0;
+  radarFetchNotBefore = 0;
+  if (!sdReady || ESP.getMaxAllocHeap() < SCAN_MIN_BLOCK) return;
+  File dir = SD.open(RADAR_DIR);
+  if (!dir || !dir.isDirectory()) { if (dir) dir.close(); return; }
+  String doomed[16]; int nd = 0;
+  for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+    if (!f.isDirectory() && nd < 16) doomed[nd++] = String(RADAR_DIR) + "/" + String(f.name()).substring(String(f.name()).lastIndexOf('/') + 1);
+    f.close();
+  }
+  dir.close();
+  for (int i = 0; i < nd; ++i) SD.remove(doomed[i].c_str());
+  Serial.printf("Radar: cache cleared (%d file(s))\n", nd);
+}
+
+// --- PNG -> raw RGB565 conversion (PNGdec, line by line) ---
+struct RadarConv {
+  PNG *png;
+  File out;
+  int w, h;          // visible frame size
+  uint16_t *line;
+  bool ok;
+};
+static File radarPngFile;
+static void *radarPngOpen(const char *fn, int32_t *size) {
+  radarPngFile = SD.open(fn, FILE_READ);
+  if (!radarPngFile) { *size = 0; return nullptr; }
+  *size = radarPngFile.size();
+  return &radarPngFile;
+}
+static void radarPngClose(void *) { if (radarPngFile) radarPngFile.close(); }
+static int32_t radarPngRead(PNGFILE *, uint8_t *buf, int32_t len) { return radarPngFile ? radarPngFile.read(buf, len) : 0; }
+static int32_t radarPngSeek(PNGFILE *, int32_t pos) { return (radarPngFile && radarPngFile.seek(pos)) ? pos : -1; }
+static int radarPngDraw(PNGDRAW *d) {
+  RadarConv *rc = (RadarConv *)d->pUser;
+  int ry = d->y - RADAR_CROP;
+  if (ry < 0 || ry >= rc->h || !rc->ok) return 1;
+  rc->png->getLineAsRGB565(d, rc->line, PNG_RGB565_LITTLE_ENDIAN, 0xffffffff);
+  // Location marker: white ring with a dark outline and a white centre dot.
+  const int cx = rc->w / 2, cy = rc->h / 2, dy = ry - cy;
+  if (dy >= -7 && dy <= 7) {
+    for (int dx = -7; dx <= 7; ++dx) {
+      float dd = sqrtf((float)(dx * dx + dy * dy));
+      uint16_t col; bool hit = true;
+      if (dd <= 1.6f) col = 0xFFFF;
+      else if (dd <= 2.6f) col = 0x0000;
+      else if (dd >= 3.4f && dd <= 5.2f) col = 0xFFFF;
+      else if (dd > 5.2f && dd <= 6.4f) col = 0x0000;
+      else hit = false;
+      if (hit) rc->line[cx + dx] = col;
     }
-    Serial.println("Photo: SD mount lost (radio activity or power dip?) - remounting");
-    initSD();
-    if (!sdReady) { Serial.println("Photo: SD not ready"); return false; }
-    if (photoCount > 0 && photoIndex >= photoCount) photoIndex = 0;
   }
-  if (!SD.exists(path)) { Serial.printf("Photo: missing file %s\n", path.c_str()); return false; }
-  gfx->invertDisplay(true);
-  char filename[128];
-  path.toCharArray(filename, sizeof(filename));
-  if (!jpeg.open(filename, jpegOpen, jpegClose, jpegRead, jpegSeek, jpegDraw)) {
-    Serial.printf("Photo: JPEG open failed (not a valid baseline JPEG?) %s\n", filename);
+  if (rc->out.write((const uint8_t *)rc->line, rc->w * 2) != (size_t)(rc->w * 2)) rc->ok = false;
+  return 1;
+}
+
+static bool radarConvert(const char *pngPath, const char *rawPath, int w, int h) {
+  RadarConv rc{};
+  rc.png = new (std::nothrow) PNG();
+  rc.line = (uint16_t *)malloc(w * 2);
+  if (!rc.png || !rc.line) {
+    Serial.printf("Radar: no memory to decode PNG (largest block %u)\n", ESP.getMaxAllocHeap());
+    delete rc.png; free(rc.line); return false;
+  }
+  bool ok = false;
+  if (rc.png->open(pngPath, radarPngOpen, radarPngClose, radarPngRead, radarPngSeek, radarPngDraw) == PNG_SUCCESS) {
+    if (rc.png->getWidth() == w && rc.png->getHeight() == h + RADAR_CROP) {
+      rc.w = w; rc.h = h; rc.ok = true;
+      rc.out = SD.open(RADAR_TMP_RAW, FILE_WRITE);
+      if (rc.out) {
+        int r = rc.png->decode(&rc, 0);
+        rc.out.close();
+        ok = (r == PNG_SUCCESS) && rc.ok;
+      }
+    } else {
+      Serial.printf("Radar: unexpected image size %dx%d\n", rc.png->getWidth(), rc.png->getHeight());
+    }
+    rc.png->close();
+  } else {
+    Serial.printf("Radar: not a PNG (error %d)\n", rc.png->getLastError());
+  }
+  delete rc.png; free(rc.line);
+  if (ok) {
+    SD.remove(rawPath);
+    ok = SD.rename(RADAR_TMP_RAW, rawPath);
+  }
+  if (!ok) SD.remove(RADAR_TMP_RAW);
+  return ok;
+}
+
+// Download one frame and convert it. Blocks for ~1-2 s.
+static bool radarDownloadFrame(time_t ts) {
+  if (ESP.getMaxAllocHeap() < RADAR_MIN_BLOCK_PNG) {
+    snprintf(radarErr, sizeof(radarErr), "!Paused while the Bluetooth mouse is on");
+    Serial.printf("Radar: skipped, largest block %u < %u\n", ESP.getMaxAllocHeap(), RADAR_MIN_BLOCK_PNG);
     return false;
   }
-  jpeg.setPixelType(RGB565_BIG_ENDIAN);
-  int iw = jpeg.getWidth(), ih = jpeg.getHeight();
-  int sw = gfx->width(), sh = gfx->height();
-  int options = 0, scale = 1;
-  if (iw > sw || ih > sh) { options = JPEG_SCALE_HALF; scale = 2; }
-  if ((iw/scale) > sw || (ih/scale) > sh) { options = JPEG_SCALE_QUARTER; scale = 4; }
-  if ((iw/scale) > sw || (ih/scale) > sh) { options = JPEG_SCALE_EIGHTH; scale = 8; }
-  if ((iw/scale) > sw || (ih/scale) > sh) {
-    // The decoder can only shrink by 8x; drawing this would show a cropped corner.
-    Serial.printf("Photo: %dx%d is too large (max about %dx%d); skipping %s\n", iw, ih, sw*8, sh*8, filename);
-    jpeg.close();
+  const int w = radarMapW(), h = radarMapH(), reqH = h + RADAR_CROP;
+  // Equal degrees per pixel on both axes; RADAR_SPAN_MI across a 320 px width.
+  const double degpp = ((double)RADAR_SPAN_MI / 320.0) / (69.17 * cos((double)latitude * DEG_TO_RAD));
+  const double west = (double)longitude - (w / 2.0) * degpp, east = west + w * degpp;
+  const double north = (double)latitude + (RADAR_CROP + h / 2.0) * degpp, south = north - reqH * degpp;
+  struct tm u; gmtime_r(&ts, &u);
+  char url[320];
+  snprintf(url, sizeof(url),
+           "http://mesonet.agron.iastate.edu/GIS/radmap.php?width=%d&height=%d&bbox=%.4f,%.4f,%.4f,%.4f"
+           "&layers%%5B%%5D=uscounties&layers%%5B%%5D=interstates&layers%%5B%%5D=nexrad&layers%%5B%%5D=sbw"
+           "&ts=%04d%02d%02d%02d%02d",
+           w, reqH, west, south, east, north, u.tm_year + 1900, u.tm_mon + 1, u.tm_mday, u.tm_hour, u.tm_min);
+  Serial.printf("Radar: GET %s\n", url);
+  uint32_t t0 = millis();
+  WiFiClient client;
+  HTTPClient http;
+  http.useHTTP10(true);
+  http.setConnectTimeout(8000);
+  http.setTimeout(12000);
+  http.setUserAgent("AuroraWeather-ESP32");
+  if (!http.begin(client, url)) { snprintf(radarErr, sizeof(radarErr), "!Radar request failed"); return false; }
+  int code = http.GET();
+  if (code != 200) {
+    http.end();
+    snprintf(radarErr, sizeof(radarErr), "!Radar service error (HTTP %d)", code);
+    Serial.printf("Radar: HTTP %d\n", code);
     return false;
   }
-  int dw = iw/scale, dh = ih/scale;
-  int x = max(0, (sw-dw)/2);
-  int y = (dh <= areaH) ? (areaH-dh)/2 : 0;
-  gfx->fillRect(0, 0, sw, areaH, RGB565_BLACK);
-  int ok = jpeg.decode(x, y, options);
-  jpeg.close();
-  Serial.printf("Photo: %s %dx%d scale 1/%d -> %s\n", filename, iw, ih, scale, ok==1 ? "OK" : "DECODE FAILED");
-  return ok == 1;
+  File f = SD.open(RADAR_TMP_PNG, FILE_WRITE);
+  if (!f) { http.end(); snprintf(radarErr, sizeof(radarErr), "!Can't write to the SD card"); return false; }
+  int n = http.writeToStream(&f);
+  f.close();
+  http.end();
+  if (n <= 0) {
+    SD.remove(RADAR_TMP_PNG);
+    snprintf(radarErr, sizeof(radarErr), "!Radar download failed");
+    Serial.printf("Radar: download failed (%d)\n", n);
+    return false;
+  }
+  char raw[48]; radarPath(raw, sizeof(raw), ts);
+  bool ok = radarConvert(RADAR_TMP_PNG, raw, w, h);
+  SD.remove(RADAR_TMP_PNG);
+  Serial.printf("Radar: %s %d bytes -> %s in %lu ms; largest block %u\n", raw, n, ok ? "OK" : "FAILED",
+                (unsigned long)(millis() - t0), ESP.getMaxAllocHeap());
+  if (!ok) { if (!radarErr[0]) snprintf(radarErr, sizeof(radarErr), "!Couldn't decode the radar image"); return false; }
+  radarErr[0] = 0;
+  return true;
+}
+
+// Stream cached frame `slot` from the card to the panel (rows above the nav bar).
+static bool radarDrawSlot(int slot) {
+  const int w = radarMapW(), h = radarMapH();
+  char p[48]; radarPath(p, sizeof(p), radarSlotTs[slot]);
+  File f = SD.open(p, FILE_READ);
+  if (!f) return false;
+  if ((int)f.size() != w * h * 2) { f.close(); SD.remove(p); radarSlotHave[slot] = false; --radarCached; return false; }
+  int rows = 12;
+  uint16_t *buf = nullptr;
+  while (rows > 0 && !(buf = (uint16_t *)malloc(w * rows * 2))) rows /= 2;
+  if (!buf) { f.close(); return false; }
+  bool ok = true;
+  for (int y = 0; y < h && ok; y += rows) {
+    int n = min(rows, h - y);
+    ok = f.read((uint8_t *)buf, w * n * 2) == (size_t)(w * n * 2);
+    if (ok) gfx->draw16bitRGBBitmap(0, y, buf, w, n);
+  }
+  free(buf);
+  f.close();
+  return ok;
+}
+
+// The cached slot shown at playback position `pos` (0 = oldest cached frame).
+static int radarSlotAt(int pos) {
+  for (int i = 0, k = 0; i < RADAR_FRAMES; ++i)
+    if (radarSlotHave[i] && k++ == pos) return i;
+  return -1;
 }
 
 bool showStartupSplash() {
@@ -1147,13 +1328,260 @@ uint32_t lastWeatherPageCycle=0;
 uint32_t loopHeartbeatLast=0;
 uint32_t loopHeartbeatCount=0;
 int lastTouchIrqState=HIGH;
-// Photo tab state: PIC is one of the auto-cycle pages. Each time the tab is
-// entered it shows the next photo (alphabetical order, wrapping).
-bool photoShowing=false;        // a photo is currently on screen
-bool photoAllFailed=false;      // every file failed to decode (tab is left out of the cycle)
 uint32_t sdProbeNotBefore=0;    // retry gate for the lazy SD mount
 bool pageDirty=true;
 uint32_t lastIconAnim=0;
+
+// -----------------------------------------------------------------------------
+// Home Assistant AC page
+// -----------------------------------------------------------------------------
+// Opened by tapping the body of NOW / 24H / 7D / SUN / TIME. Talks to the HA REST
+// API over plain HTTP on the LAN (no TLS, so it also fits next to the BLE mouse).
+// Connection details live in AuroraSecrets.h (see AuroraSecrets.example.h).
+#if __has_include("AuroraSecrets.h")
+#include "AuroraSecrets.h"
+#endif
+#ifndef HA_BASE_URL
+#define HA_BASE_URL ""
+#endif
+#ifndef HA_TOKEN
+#define HA_TOKEN ""
+#endif
+#ifndef HA_CLIMATE_ENTITY
+#define HA_CLIMATE_ENTITY ""
+#endif
+
+static constexpr uint32_t AC_POLL_MS              = 10UL * 1000UL;  // state refresh while the page is open
+static constexpr uint32_t AC_CONFIRM_MS           = 2000;           // re-read this long after a change
+static constexpr uint32_t AC_HOLD_MS              = 1500;           // keep the local (optimistic) value this long after a send
+static constexpr uint32_t AC_SETPOINT_DEBOUNCE_MS = 800;            // several +/- taps become one call
+static constexpr uint32_t AC_IDLE_RETURN_MS       = 60UL * 1000UL;  // back to the weather page after no touches
+static constexpr uint32_t HA_MIN_BLOCK            = 8192;           // HTTP client + small JSON document
+
+Climate ac;
+Page acReturnPage = PAGE_NOW;
+uint32_t acLastTouch = 0;
+uint32_t acPollAt = 0;            // 0 = poll on the next service pass
+bool acUnitKnown = false;         // /api/config read once
+bool acSendTemp = false;
+uint32_t acSendTempAt = 0;
+char acSendMode[16] = "";
+char acSendFan[16] = "";
+uint32_t acHoldUntil = 0;
+
+static bool haConfigured() { return HA_BASE_URL[0] && HA_TOKEN[0] && HA_CLIMATE_ENTITY[0]; }
+
+static void haSetHttpError(int code) {
+  ac.online = false;
+  if (code == 401) snprintf(ac.err, sizeof(ac.err), "Auth failed (401)");
+  else if (code == 404) snprintf(ac.err, sizeof(ac.err), "Entity not found");
+  else if (code < 0) snprintf(ac.err, sizeof(ac.err), "HA offline");
+  else snprintf(ac.err, sizeof(ac.err), "HA error (HTTP %d)", code);
+}
+
+static bool haBegin(HTTPClient &http, WiFiClient &client, const char *path) {
+  if (strncmp(HA_BASE_URL, "https:", 6) == 0) { snprintf(ac.err, sizeof(ac.err), "Use an http:// HA URL"); return false; }
+  if (ESP.getMaxAllocHeap() < HA_MIN_BLOCK) {
+    snprintf(ac.err, sizeof(ac.err), "Low memory");
+    Serial.printf("HA: skipped, largest block %u\n", ESP.getMaxAllocHeap());
+    return false;
+  }
+  String url = HA_BASE_URL;
+  while (url.endsWith("/")) url.remove(url.length() - 1);
+  url += path;
+  http.useHTTP10(true);
+  http.setConnectTimeout(3000);
+  http.setTimeout(5000);
+  http.setUserAgent("AuroraWeather-ESP32");
+  if (!http.begin(client, url)) { snprintf(ac.err, sizeof(ac.err), "Bad HA_BASE_URL"); return false; }
+  http.addHeader("Authorization", String("Bearer ") + HA_TOKEN);
+  return true;
+}
+
+// HA reports temperatures in its own unit system; read it once.
+static void haFetchConfig() {
+  WiFiClient client;
+  HTTPClient http;
+  if (!haBegin(http, client, "/api/config")) return;
+  int code = http.GET();
+  if (code != HTTP_CODE_OK) { http.end(); haSetHttpError(code); return; }
+  JsonDocument filter;
+  filter["unit_system"]["temperature"] = true;
+  JsonDocument doc;
+  DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+  http.end();
+  if (err) return;
+  const char *u = doc["unit_system"]["temperature"] | "";
+  if (!u[0]) return;
+  ac.unitF = strchr(u, 'F') != nullptr;
+  acUnitKnown = true;
+  Serial.printf("HA: temperature unit %s\n", ac.unitF ? "F" : "C");
+}
+
+static void haCopyStr(char *dst, size_t n, JsonVariantConst v) { strlcpy(dst, v.is<const char *>() ? v.as<const char *>() : "", n); }
+static float haNum(JsonVariantConst v, float dflt) { return v.isNull() ? dflt : v.as<float>(); }
+
+// Read the climate entity. Returns true if anything visible changed.
+static bool haFetchClimate() {
+  Climate n = ac;                 // start from the current state so an unchanged reply compares equal
+  char path[96];
+  snprintf(path, sizeof(path), "/api/states/%s", HA_CLIMATE_ENTITY);
+  WiFiClient client;
+  HTTPClient http;
+  bool ok = false;
+  if (haBegin(http, client, path)) {
+    uint32_t t0 = millis();
+    int code = http.GET();
+    if (code != HTTP_CODE_OK) {
+      http.end();
+      haSetHttpError(code);
+      Serial.printf("HA: state read failed (HTTP %d)\n", code);
+    } else {
+      JsonDocument filter;
+      filter["state"] = true;
+      JsonObject fa = filter["attributes"].to<JsonObject>();
+      static const char *keys[] = {"current_temperature", "temperature", "min_temp", "max_temp", "target_temp_step",
+                                   "hvac_modes", "fan_modes", "fan_mode", "hvac_action", "friendly_name"};
+      for (const char *k : keys) fa[k] = true;
+      JsonDocument doc;
+      DeserializationError err = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
+      http.end();
+      if (err) {
+        snprintf(ac.err, sizeof(ac.err), "Bad reply from HA");
+        Serial.printf("HA: JSON error %s\n", err.c_str());
+      } else {
+        ok = true;
+        Serial.printf("HA: state read in %lu ms\n", (unsigned long)(millis() - t0));
+        JsonObjectConst at = doc["attributes"];
+        const char *state = doc["state"] | "";
+        haCopyStr(n.hvacMode, sizeof(n.hvacMode), doc["state"]);
+        haCopyStr(n.hvacAction, sizeof(n.hvacAction), at["hvac_action"]);
+        haCopyStr(n.fanMode, sizeof(n.fanMode), at["fan_mode"]);
+        haCopyStr(n.name, sizeof(n.name), at["friendly_name"]);
+        n.current = haNum(at["current_temperature"], NAN);
+        n.target = haNum(at["temperature"], NAN);
+        n.minT = haNum(at["min_temp"], n.unitF ? 60.0f : 16.0f);
+        n.maxT = haNum(at["max_temp"], n.unitF ? 90.0f : 32.0f);
+        n.step = haNum(at["target_temp_step"], n.unitF ? 1.0f : 0.5f);
+        if (n.maxT <= n.minT) n.maxT = n.minT + 1;
+        // Modes in a fixed, familiar order; anything unknown fills the remaining slots.
+        static const char *order[] = {"off", "cool", "heat", "dry", "fan_only", "auto", "heat_cool"};
+        JsonArrayConst hm = at["hvac_modes"];
+        n.modeCount = 0;
+        memset(n.modes, 0, sizeof(n.modes));
+        for (const char *o : order)
+          for (JsonVariantConst v : hm)
+            if (n.modeCount < AC_MAX_MODES && strcmp(v | "", o) == 0) strlcpy(n.modes[n.modeCount++], o, sizeof(n.modes[0]));
+        for (JsonVariantConst v : hm) {
+          const char *s = v | "";
+          bool known = false;
+          for (const char *o : order) known |= strcmp(s, o) == 0;
+          if (!known && s[0] && n.modeCount < AC_MAX_MODES) strlcpy(n.modes[n.modeCount++], s, sizeof(n.modes[0]));
+        }
+        n.fanCount = 0;
+        memset(n.fans, 0, sizeof(n.fans));
+        // "auto" first (like the mode buttons), then the speeds in HA's order.
+        JsonArrayConst fm = at["fan_modes"];
+        for (JsonVariantConst v : fm)
+          if (n.fanCount < AC_MAX_FANS && !strcasecmp(v | "", "auto")) strlcpy(n.fans[n.fanCount++], v | "", sizeof(n.fans[0]));
+        for (JsonVariantConst v : fm)
+          if (n.fanCount < AC_MAX_FANS && strcasecmp(v | "", "auto")) strlcpy(n.fans[n.fanCount++], v | "", sizeof(n.fans[0]));
+        n.online = true;
+        n.err[0] = 0;
+        if (!strcmp(state, "unavailable") || !strcmp(state, "unknown")) snprintf(n.err, sizeof(n.err), "AC is %s in HA", state);
+        else n.valid = true;
+        // Keep what the user just picked until HA has had time to apply it.
+        if (acSendTemp || (acHoldUntil && (int32_t)(millis() - acHoldUntil) < 0)) {
+          n.target = ac.target;
+          strlcpy(n.hvacMode, ac.hvacMode, sizeof(n.hvacMode));
+          strlcpy(n.fanMode, ac.fanMode, sizeof(n.fanMode));
+        }
+      }
+    }
+  }
+  if (!ok) { n.online = false; strlcpy(n.err, ac.err, sizeof(n.err)); }
+  bool changed = memcmp(&n, &ac, sizeof(ac)) != 0;
+  ac = n;
+  return changed;
+}
+
+// POST /api/services/climate/<service> {"entity_id": ..., key: value}
+static bool haCallService(const char *service, const char *key, const char *strVal, float numVal) {
+  char path[64];
+  snprintf(path, sizeof(path), "/api/services/climate/%s", service);
+  WiFiClient client;
+  HTTPClient http;
+  if (!haBegin(http, client, path)) return false;
+  http.addHeader("Content-Type", "application/json");
+  JsonDocument body;
+  body["entity_id"] = HA_CLIMATE_ENTITY;
+  if (strVal) body[key] = strVal; else body[key] = numVal;
+  String s;
+  serializeJson(body, s);
+  int code = http.POST(s);
+  http.end();
+  Serial.printf("HA: %s %s -> HTTP %d\n", service, s.c_str(), code);
+  if (code != HTTP_CODE_OK) { haSetHttpError(code); return false; }
+  return true;
+}
+
+void openAcPage() {
+  acReturnPage = page;
+  page = PAGE_AC;
+  acLastTouch = millis();
+  acPollAt = 0;
+  ac.configured = haConfigured();
+  if (!acUnitKnown) ac.unitF = fahrenheit;
+  pageDirty = true;
+  Serial.printf("AC page: opened from page %d\n", (int)acReturnPage);
+}
+
+// Sends queued changes, polls the entity, and returns to the weather pages when idle.
+void serviceHomeAssistant(uint32_t now) {
+  if (page != PAGE_AC) return;
+  if (!haEnabled) { page = acReturnPage; lastWeatherPageCycle = millis(); pageDirty = true; return; }
+  // `now` is sampled at the top of loop(), before handleTouch() may have set
+  // acLastTouch to a later millis(); re-read it and compare signed so a touch from
+  // this same pass can never look like a 49-day-old one.
+  now = millis();
+  if ((int32_t)(now - acLastTouch) >= (int32_t)AC_IDLE_RETURN_MS) {
+    page = acReturnPage;
+    lastWeatherPageCycle = now;
+    pageDirty = true;
+    Serial.printf("AC page: idle, back to page %d\n", (int)page);
+    return;
+  }
+  if (!ac.configured) return;
+  if (!wifiConnectedCached) {
+    if (strcmp(ac.err, "No Wi-Fi") != 0) { snprintf(ac.err, sizeof(ac.err), "No Wi-Fi"); ac.online = false; pageDirty = true; }
+    return;
+  }
+  auto afterSend = [&](bool ok) {
+    acHoldUntil = ok ? millis() + AC_HOLD_MS : 0;      // on failure the next poll restores HA's real state
+    acPollAt = millis() + (ok ? AC_CONFIRM_MS : 0);
+    if (!ok) pageDirty = true;
+  };
+  if (acSendTemp && (int32_t)(now - acSendTempAt) >= 0) {
+    acSendTemp = false;
+    afterSend(haCallService("set_temperature", "temperature", nullptr, ac.target));
+    return;
+  }
+  if (acSendMode[0]) {
+    char m[16]; strlcpy(m, acSendMode, sizeof(m)); acSendMode[0] = 0;
+    afterSend(haCallService("set_hvac_mode", "hvac_mode", m, 0));
+    return;
+  }
+  if (acSendFan[0]) {
+    char f[16]; strlcpy(f, acSendFan, sizeof(f)); acSendFan[0] = 0;
+    afterSend(haCallService("set_fan_mode", "fan_mode", f, 0));
+    return;
+  }
+  if (acPollAt == 0 || (int32_t)(now - acPollAt) >= 0) {
+    if (!acUnitKnown) haFetchConfig();
+    if (haFetchClimate()) pageDirty = true;
+    acPollAt = millis() + AC_POLL_MS;
+  }
+}
 
 // -----------------------------------------------------------------------------
 // Settings and Wi-Fi configuration pages
@@ -1466,6 +1894,7 @@ void handleSettingsTouch(const TouchPoint &p) {
       saveConfig();
       setStatus("Location saved");
       wx.valid=false; weatherLast=0;
+      radarClearCache();                       // frames are centred on the old location
       if(wifiConnectedCached){ weatherFetchPending=true; weatherFetchNotBefore=millis()+250; }
       settingsView=SETTINGS_MAIN; pageDirty=true;
       Serial.printf("Location saved: %s %.5f %.5f\n",locationName.c_str(),latitude,longitude);
@@ -1510,24 +1939,105 @@ void handleSettingsTouch(const TouchPoint &p) {
     int x0=L.brTrack.x+8, sw=max(1,L.brTrack.w-16);
     brightness=constrain(10+(p.x-x0)*90/sw,10,100); setBrightness(brightness); saveConfig(); pageDirty=true; return;
   }
-  if(hitRect(p,L.photos,2)){
-    photoEnabled=!photoEnabled;
-    if(photoEnabled) { photoAllFailed=false; sdProbeNotBefore=0; }   // give the tab a fresh chance
+  if(hitRect(p,L.radar,2)){
+    radarEnabled=!radarEnabled;
+    if(radarEnabled) { sdProbeNotBefore=0; radarFetchNotBefore=0; }   // start fetching right away
     saveConfig(); pageDirty=true; return;
   }
-  if(hitRect(p,L.rescan,2)){
-    if(bleMouse.isStarted() && ESP.getMaxAllocHeap() < SD_MIN_BLOCK_BLE) {
-      // Safety net: only if the BLE stack really left too little memory to allocate.
-      setStatus("Low memory: restart to rescan", 6000);
+  if(hitRect(p,L.ha,2)){
+    haEnabled=!haEnabled;
+    setStatus(haEnabled ? "Home Assistant on" : "Home Assistant off");
+    Serial.printf("HA: integration %s\n", haEnabled ? "enabled" : "disabled");
+    saveConfig(); pageDirty=true; return;
+  }
+  if(hitRect(p,L.cycMinus,1)){ stepPageCycle(-1); saveConfig(); pageDirty=true; return; }
+  if(hitRect(p,L.cycPlus,1)){ stepPageCycle(+1); saveConfig(); pageDirty=true; return; }
+  if(hitRect(p,L.radarRefresh,2)){
+    if(bleMouse.isStarted() && ESP.getMaxAllocHeap() < RADAR_MIN_BLOCK_PNG) {
+      // The BLE stack leaves too little memory to decode new radar frames.
+      setStatus("Turn the mouse off to refresh radar", 6000);
       pageDirty=true; return;
     }
-    sdProbeNotBefore=0; photoAllFailed=false; photoIndex=-1;
+    sdProbeNotBefore=0;
     initSD();
-    setStatus(sdReady ? "SD rescanned" : "SD not found");
+    if(sdReady) radarClearCache();
+    setStatus(sdReady ? "Radar refreshing" : "SD card not found");
     pageDirty=true; return;
   }
   if(hitRect(p,L.mouse,2)){settingsView=SETTINGS_MOUSE;pageDirty=true;return;}
   if(hitRect(p,L.cal,2)){touchCal.valid=false;calibrateTouch();pageDirty=true;return;}
+}
+
+void buildModel(UiModel &m);
+
+// Re-compose only the dial (cheap enough to follow a finger over software SPI).
+static void renderAcDial() {
+  int w = gfx->width(), h = gfx->height();
+  UiModel m;
+  buildModel(m);
+  uiRenderRegion(w, h, m, acLayout(w, h, &ac).dial);
+}
+
+static void acQueueTarget(uint32_t delayMs) {
+  acSendTemp = true;
+  acSendTempAt = millis() + delayMs;
+}
+
+void handleAcTouch(const TouchPoint &p) {
+  int w = gfx->width(), h = gfx->height();
+  acLastTouch = millis();
+  AcLayout L = acLayout(w, h, &ac);
+  for (int i = 0; i < L.nModes; ++i) if (hitRect(p, L.mode[i], 1)) {
+    if (strcmp(ac.modes[i], ac.hvacMode) != 0) {
+      strlcpy(ac.hvacMode, ac.modes[i], sizeof(ac.hvacMode));
+      strlcpy(acSendMode, ac.modes[i], sizeof(acSendMode));
+      ac.hvacAction[0] = 0;
+      pageDirty = true;
+    }
+    waitTouchRelease();
+    return;
+  }
+  for (int i = 0; i < L.nFans; ++i) if (hitRect(p, L.fan[i], 1)) {
+    if (strcmp(ac.fans[i], ac.fanMode) != 0) {
+      strlcpy(ac.fanMode, ac.fans[i], sizeof(ac.fanMode));
+      strlcpy(acSendFan, ac.fans[i], sizeof(acSendFan));
+      pageDirty = true;
+    }
+    waitTouchRelease();
+    return;
+  }
+  bool canSet = ac.valid && !isnan(ac.target) && strcmp(ac.hvacMode, "off") != 0;
+  if (canSet && (hitRect(p, L.minus, 4) || hitRect(p, L.plus, 4))) {
+    float st = ac.step > 0 ? ac.step : 1.0f;
+    float v = ac.target + (hitRect(p, L.plus, 4) ? st : -st);
+    v = v < ac.minT ? ac.minT : (v > ac.maxT ? ac.maxT : v);
+    if (v != ac.target) { ac.target = v; renderAcDial(); acQueueTarget(AC_SETPOINT_DEBOUNCE_MS); }
+    waitTouchRelease();
+    return;
+  }
+  if (canSet && acDialHit(L, p.x, p.y)) {
+    // Drag the knob. Each sample is applied one step late, so the noisy reading a
+    // resistive panel produces as the finger lifts is never used.
+    float start = ac.target;
+    TouchPoint prev = p;
+    bool dirty = false;
+    uint32_t lastDraw = 0, began = millis();
+    while (millis() - began < 15000) {
+      delay(12);
+      TouchPoint q = readTouch();
+      if (!q.touched) break;
+      float v = acValueAt(L, ac, prev.x, prev.y);
+      if (v != ac.target) { ac.target = v; dirty = true; }
+      if (dirty && millis() - lastDraw >= 60) { renderAcDial(); lastDraw = millis(); dirty = false; }
+      prev = q;
+    }
+    if (dirty) renderAcDial();
+    if (ac.target != start) acQueueTarget(150);
+    acLastTouch = millis();
+    delay(35);
+    return;
+  }
+  waitTouchRelease();             // anywhere else: just keeps the page open
 }
 
 void handleTouch(const TouchPoint &p) {
@@ -1562,14 +2072,22 @@ void handleTouch(const TouchPoint &p) {
   }
 
   if(page==PAGE_SETTINGS){ handleSettingsTouch(p); waitTouchRelease(); return; }
-  // Tap the photo itself to skip to the next one (and restart the dwell timer).
-  if(page==PAGE_PHOTO && photoShowing && photoCount>1){
-    photoIndex=(photoIndex+1)%photoCount;
-    lastWeatherPageCycle=millis();
+  // Radar map: the play/pause button switches between the loop and the newest
+  // frame (remembered); a tap anywhere else replays the loop from the start.
+  if(page==PAGE_RADAR && radarPlaying){
+    if(hitRect(p,radarLayout(w,h).anim,6)){
+      radarAnimate=!radarAnimate;
+      saveConfig();
+      Serial.printf("Radar: animation %s\n", radarAnimate ? "on" : "off");
+    }
     pageDirty=true;
     waitTouchRelease();
     return;
   }
+  if(page==PAGE_AC){ handleAcTouch(p); return; }
+  // Any tap on the body of a weather page opens the AC page (RADAR and SETTINGS
+  // keep their own touch handling above).
+  if(page>=PAGE_NOW && page<=PAGE_TIME){ if(haEnabled) openAcPage(); waitTouchRelease(); return; }
 }
 
 // -----------------------------------------------------------------------------
@@ -1582,6 +2100,7 @@ static char kbSubBuf[80];
 
 void buildModel(UiModel &m) {
   m.wx=&wx;
+  m.ac=&ac;
   m.page=page;
   m.sview=settingsView;
   m.wifiOn=wifiConnectedCached;
@@ -1590,13 +2109,25 @@ void buildModel(UiModel &m) {
   m.mph=mph;
   m.rotation=displayRotation;
   m.brightness=brightness;
-  m.photoEnabled=photoEnabled;
+  m.radarEnabled=radarEnabled;
+  m.haEnabled=haEnabled;
   m.mouseEnabled=mouseEnabled;
   m.bleConnected=bleMouse.isStarted() && bleMouse.isConnected();
   m.sdReady=sdReady;
-  m.photoCount=photoCount;
-  m.photoFailed=photoAllFailed;
-  m.cycleSec=(int)(WEATHER_PAGE_CYCLE_MS/1000UL);
+  m.radarFrames=radarCached;
+  m.radarPlaying=radarPlaying;
+  m.radarFrameIdx=radarPlayPos;
+  m.radarAnimate=radarAnimate;
+  {
+    int slot=radarPlaying ? radarSlotAt(radarPlayPos) : -1;
+    m.radarTimeValid=(slot>=0);
+    if(slot>=0) { time_t t=radarSlotTs[slot]; localtime_r(&t,&m.radarFrameTm); }
+  }
+  if(radarErr[0]) m.radarStatus=radarErr;
+  else if(!wifiConnectedCached) m.radarStatus="!Waiting for Wi-Fi";
+  else if(!radarValidTime(time(nullptr))) m.radarStatus="Waiting for the clock to sync";
+  else m.radarStatus="";
+  m.cycleSec=pageCycleSec;
   m.mouseMin=mouseMinSec;
   m.mouseMax=mouseMaxSec;
   m.mouseMove=mouseMoveMax;
@@ -1640,46 +2171,43 @@ void buildModel(UiModel &m) {
   m.wifiSsid=wifiSsid.c_str();
 }
 
-// PIC tab: decode the next photo (or the current one on a plain redraw) above the
-// nav bar, then re-compose only the nav bar on top. Returns false when nothing
-// can be shown so render() falls back to the information page.
-bool renderPhotoTab(bool advance) {
-  int w=gfx->width(), h=gfx->height();
-  int areaH=h-UI_NAV_H;
-  if(advance || photoIndex<0) photoIndex=(photoIndex+1)%photoCount;   // ordered, wraps
-  for(int tries=0; tries<photoCount; ++tries) {
-    if(showJpegFit(photoFiles[photoIndex], areaH)) {
-      UiModel m;
-      buildModel(m);
-      uiRenderRegion(w,h,m,Rect{0,uiNavTop(h),w,UI_NAV_H});
-      photoShowing=true;
-      lastWeatherPageCycle=millis();          // full dwell time starts when the photo appears
-      return true;
-    }
-    photoIndex=(photoIndex+1)%photoCount;     // skip a bad file
+// RADAR tab: show the oldest cached frame and start the loop. Returns false when
+// nothing is cached so render() falls back to the information page.
+bool renderRadarTab() {
+  if(!sdReady && !bleMouse.isStarted()) {
+    Serial.println("Radar page: initializing SD on demand");
+    initSD();
   }
-  photoAllFailed=true;
-  photoShowing=false;
-  Serial.println("Photo: no displayable photos; PIC tab removed from the cycle");
-  return false;
+  radarRefreshPlan();
+  if(!sdReady || radarCached==0) return false;
+  int w=gfx->width(), h=gfx->height();
+  gfx->invertDisplay(false);
+  radarPlayPos=radarAnimate ? 0 : radarCached-1;   // still mode: newest frame only
+  int slot=radarSlotAt(radarPlayPos);
+  if(slot<0 || !radarDrawSlot(slot)) { radarPlaying=false; return false; }
+  radarPlaying=true;
+  UiModel m;
+  buildModel(m);
+  RadarLayout L=radarLayout(w,h);
+  uiRenderRegion(w,h,m,L.chip);
+  uiRenderRegion(w,h,m,L.key);
+  uiRenderRegion(w,h,m,L.anim);
+  uiRenderRegion(w,h,m,Rect{0,uiNavTop(h),w,UI_NAV_H});
+  radarNextFrameAt=millis()+(radarCached>1 ? RADAR_FRAME_MS : RADAR_HOLD_MS);
+  return true;
 }
 
 void render() {
   // V4: the band compositor writes every pixel exactly once, so there is no
   // fillScreen() pre-clear (that was the source of the old page-change flash).
   bool entering=(page!=lastRenderedPage);
-  if(page==PAGE_PHOTO && !sdReady && photoCount==0 && !bleMouse.isStarted()) {
-    Serial.println("Photos page: initializing SD on demand");
-    initSD();
+  if(page==PAGE_RADAR && renderRadarTab()) {
+    if(entering) lastWeatherPageCycle=millis();   // full dwell time starts when the map appears
+    lastRenderedPage=page;
+    pageDirty=false;
+    return;
   }
-  if(page==PAGE_PHOTO && sdReady && photoCount>0 && !photoAllFailed) {
-    if(renderPhotoTab(entering)) {
-      lastRenderedPage=page;
-      pageDirty=false;
-      return;
-    }
-  }
-  photoShowing=false;
+  radarPlaying=false;
   UiModel m;
   buildModel(m);
   if(!uiRenderPage(gfx->width(),gfx->height(),m)) {
@@ -1690,6 +2218,57 @@ void render() {
   }
   lastRenderedPage=page;
   pageDirty=false;
+}
+
+// Advance the radar loop: stream the next cached frame, then refresh the time chip.
+void serviceRadarAnimation(uint32_t now) {
+  if(pageDirty || page!=PAGE_RADAR || !radarPlaying || !radarAnimate) return;
+  if((int32_t)(now-radarNextFrameAt) < 0) return;
+  if(radarCached<=1) { radarNextFrameAt=now+RADAR_HOLD_MS; return; }
+  radarPlayPos=(radarPlayPos+1)%radarCached;
+  int slot=radarSlotAt(radarPlayPos);
+  if(slot<0 || !radarDrawSlot(slot)) { pageDirty=true; return; }   // card trouble: fall back to the info page
+  int w=gfx->width(), h=gfx->height();
+  UiModel m;
+  buildModel(m);
+  RadarLayout L=radarLayout(w,h);
+  uiRenderRegion(w,h,m,L.chip);
+  uiRenderRegion(w,h,m,L.key);
+  uiRenderRegion(w,h,m,L.anim);
+  radarNextFrameAt=millis()+(radarPlayPos==radarCached-1 ? RADAR_HOLD_MS : RADAR_FRAME_MS);
+}
+
+// Background download: at most one missing frame per call (newest first), so the
+// UI never stalls for more than one request. Runs whether or not the tab is shown,
+// so the loop is ready when the cycle gets there.
+void serviceRadarFetch(uint32_t now) {
+  if(!radarEnabled) return;
+  if(radarFetchNotBefore && (int32_t)(now-radarFetchNotBefore) < 0) return;
+  radarFetchNotBefore=now+RADAR_CHECK_MS;
+  if(!radarValidTime(time(nullptr))) return;
+  if(!sdReady) {
+    if(bleMouse.isStarted()) return;
+    if(sdProbeNotBefore && (int32_t)(now-sdProbeNotBefore)<0) return;
+    initSD();
+    if(!sdReady) { sdProbeNotBefore=millis()+300000UL; if(page==PAGE_RADAR) pageDirty=true; return; }
+  }
+  int before=radarCached;
+  radarRefreshPlan();
+  int want=-1;
+  for(int i=RADAR_FRAMES-1;i>=0;--i) if(!radarSlotHave[i]) { want=i; break; }
+  if(want<0) { if(radarErr[0]) { radarErr[0]=0; if(page==PAGE_RADAR && !radarPlaying) pageDirty=true; } return; }
+  bool hadErr=radarErr[0]!=0;
+  if(radarDownloadFrame(radarSlotTs[want])) {
+    radarSlotHave[want]=true;
+    ++radarCached;
+    radarFetchNotBefore=millis()+1500;           // keep going until the loop is complete
+    // Still mode shows only the newest frame, so put a fresher one on screen right away.
+    if(page==PAGE_RADAR && radarPlaying && !radarAnimate && radarSlotAt(radarCached-1)==want) pageDirty=true;
+  } else {
+    radarFetchNotBefore=millis()+RADAR_RETRY_MS;
+  }
+  // The info page shows progress; a playing loop picks new frames up on its next pass.
+  if(page==PAGE_RADAR && !radarPlaying && (radarCached!=before || hadErr!=(radarErr[0]!=0))) pageDirty=true;
 }
 
 // Animate only the weather icon on the NOW page by re-compositing its small
@@ -1826,33 +2405,38 @@ void serviceBleWiFiRestore(uint32_t now) {
   }
 }
 
-// Is the PIC tab part of the rotation right now? The SD card is mounted lazily
-// here (V3.8 keeps it out of the boot path); a failed mount is retried every 5 min.
-bool photoCycleAvailable() {
-  if(!photoEnabled || photoAllFailed) return false;
+// Is the RADAR tab part of the rotation right now? Only when frames are cached;
+// the SD card is mounted lazily here (V3.8 keeps it out of the boot path).
+bool radarCycleAvailable() {
+  if(!radarEnabled) return false;
   if(!sdReady) {
     if(bleMouse.isStarted()) return false;     // no room to mount now; it was tried before BLE started
     uint32_t now=millis();
     if(sdProbeNotBefore && (int32_t)(now-sdProbeNotBefore)<0) return false;
-    Serial.println("Photo tab: mounting SD for the auto-cycle");
+    Serial.println("Radar tab: mounting SD for the auto-cycle");
     initSD();
     if(!sdReady) { sdProbeNotBefore=millis()+300000UL; return false; }
   }
-  return photoCount>0;
+  radarRefreshPlan();
+  return radarCached>0;
 }
 
-// NOW -> 24H -> 7D -> SUN -> TIME -> [PIC] -> NOW ; every tab dwells the same time.
+// NOW -> 24H -> 7D -> SUN -> TIME -> [RADAR] -> NOW ; every tab dwells the same time.
 void serviceWeatherPageCycle(uint32_t now) {
-  if(page < PAGE_NOW || page > PAGE_PHOTO) {
+  if(page < PAGE_NOW || page > PAGE_RADAR) {
     lastWeatherPageCycle = now;
     return;
   }
+  // `now` is sampled at the top of loop(), before handleTouch() may have set
+  // lastWeatherPageCycle to a later millis(). Re-read it and compare signed so a
+  // nav tap from this same pass can't look 49 days old and skip the page at once.
+  now = millis();
   if(lastWeatherPageCycle == 0) lastWeatherPageCycle = now;
-  if(now-lastWeatherPageCycle < WEATHER_PAGE_CYCLE_MS) return;
+  if((int32_t)(now-lastWeatherPageCycle) < (int32_t)((uint32_t)pageCycleSec * 1000UL)) return;
 
   Page next;
-  if(page == PAGE_TIME) next = photoCycleAvailable() ? PAGE_PHOTO : PAGE_NOW;
-  else if(page == PAGE_PHOTO) next = PAGE_NOW;
+  if(page == PAGE_TIME) next = radarCycleAvailable() ? PAGE_RADAR : PAGE_NOW;
+  else if(page == PAGE_RADAR) next = PAGE_NOW;
   else next = (Page)((int)page + 1);
 
   page = next;
@@ -1919,6 +2503,8 @@ void setup() {
 
   loadConfig();
   loadTouchCalibration();
+  ac.configured=haConfigured();
+  ac.unitF=fahrenheit;
 
   // V3.17.6: BLE HID is intentionally NOT started during boot.
   // First boot after upgrading from V3.17.5 forces the jiggler OFF once so
@@ -1950,9 +2536,8 @@ void setup() {
 
   if(!touchCal.valid) calibrateTouch();
 
-  // V3.8: defer SD initialization until the Photos page or explicit RESCAN SD.
+  // V3.8: defer SD initialization until the radar needs it.
   sdReady=false;
-  photoCount=0;
   WiFi.persistent(false);
   WiFi.setAutoReconnect(false);
 
@@ -2088,6 +2673,7 @@ void loop() {
   serviceBleWiFiRestore(now);
   serviceMouseJiggler(now);
   serviceWeatherPageCycle(now);
+  serviceHomeAssistant(now);
   if(page==PAGE_TIME) {
     time_t clockNow=time(nullptr);
     if(clockNow >= 1700000000) {
@@ -2153,6 +2739,9 @@ void loop() {
                     WEATHER_RETRY_MS/1000UL, ESP.getFreeHeap());
     }
   }
+  else if(!wifiUiBusy && wifiConnectedCached && !weatherFetchPending) {
+    serviceRadarFetch(now);
+  }
 
   // Status text in the header clears itself after a few seconds.
   if(settingsStatusUntil && (int32_t)(now-settingsStatusUntil)>=0) {
@@ -2173,6 +2762,9 @@ void loop() {
     setBrightness(brightness);
     Serial.printf("Render: complete page=%d heap=%u backlight=%u%%\n", (int)page, ESP.getFreeHeap(), brightness);
   }
-  else serviceIconAnimation(now);
+  else {
+    serviceIconAnimation(now);
+    serviceRadarAnimation(now);
+  }
   delay(8);
 }

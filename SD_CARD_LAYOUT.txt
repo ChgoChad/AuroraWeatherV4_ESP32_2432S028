@@ -1,15 +1,7 @@
-Format the microSD card as FAT32 and create:
+Format the microSD card as FAT32. No folders need to be created.
 
 SD CARD ROOT
-└── photos
-    ├── your_photo_1.jpg
-    ├── your_photo_2.jpg
-    └── ...
+└── radar        (created automatically; cached radar frames, safe to delete)
 
-The startup Aurora splash is embedded in firmware in V3.17.0 and does NOT need to be on the SD card.
-The included aurora_splash.jpg is provided as a reference/example image.
-
-Recommended photo format:
-- Baseline RGB JPEG
-- 320x240 landscape preferred
-- Larger 4:3 JPEGs are automatically scaled by JPEGDEC
+The RADAR tab needs the card. The startup Aurora splash is embedded in firmware and does NOT need to be on the SD card.
+The included aurora_splash.jpg is only a reference image.

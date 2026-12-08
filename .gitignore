@@ -51,3 +51,6 @@ Secrets.h
 arduino_secrets.h
 credentials.h
 .env
+
+# ---- Home Assistant credentials (AuroraSecrets.example.h is the template) ----
+AuroraSecrets.h
